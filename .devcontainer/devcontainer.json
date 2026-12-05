@@ -1,0 +1,16 @@
+{
+    "build": {
+        "dockerfile": "Dockerfile"
+    },
+    "runArgs": ["-p", "4291:4291"],
+    "mounts": [
+        {
+            "source": "${localWorkspaceFolder}",
+            "target": "/workspace",
+            "type": "bind"
+        }
+    ],
+    "forwardPorts": [4291],
+    "postCreateCommand": "cd lobby && npm install",
+    "postStartCommand": "opencode service set hostname 0.0.0.0 && opencode service set port 4291 && opencode service start"
+}
