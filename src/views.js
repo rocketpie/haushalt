@@ -1,0 +1,404 @@
+'use strict';
+
+const { localHour, formatGermanDate } = require('./util');
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+
+const icons = {
+  logo: `<svg viewBox="0 0 32 32" aria-hidden="true" fill="none"><path d="M4.8 14.7 16 4.8l11.2 9.9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.6 13.2V27h16.8V13.2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.8 27v-6.4h6.4V27" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  cart: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M3 4h2l2.3 10.5h10.9L20.5 7H6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9" cy="19" r="1.3" fill="currentColor"/><circle cx="17.5" cy="19" r="1.3" fill="currentColor"/></svg>`,
+  list: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M9 6h11M9 12h11M9 18h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m3.5 6 1.3 1.3L7 5.1M3.5 12l1.3 1.3L7 11.1M3.5 18l1.3 1.3L7 17.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  bell: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.2 7-2.2 7h16.4S18 15 18 9Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 20h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  calendar: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 3v4M16 3v4M3 10h18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  users: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="9" cy="8" r="3.2" stroke="currentColor" stroke-width="1.8"/><path d="M3 20c0-3.2 2.7-5.5 6-5.5s6 2.3 6 5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M15.5 5.3a3.2 3.2 0 0 1 0 5.9M17 14.8c2.4.5 4 2.4 4 5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  shield: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M12 3 5 6v5.5c0 4.4 2.9 7.8 7 9.5 4.1-1.7 7-5.1 7-9.5V6l-7-3Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m9 12 2 2 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  mail: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="18" height="14" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="m4 7 8 6 8-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  plus: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
+  trash: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  lock: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="4.5" y="10" width="15" height="10.5" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+};
+
+function brand() {
+  return `<a class="brand" href="/" aria-label="Haushalt Startseite"><span class="brand-mark">${icons.logo}</span><span class="brand-name">Haushalt</span></a>`;
+}
+
+function simpleHeader() {
+  return `<header class="site-header site-header--simple"><div class="header-inner">${brand()}</div></header>`;
+}
+
+function appHeader(auth, active) {
+  const navLink = (href, label, key) =>
+    `<a href="${href}" class="nav-link${active === key ? ' is-active' : ''}"${active === key ? ' aria-current="page"' : ''}>${label}</a>`;
+  return `
+    <header class="site-header">
+      <div class="header-inner">
+        ${brand()}
+        <nav class="main-nav" aria-label="Hauptnavigation">
+          ${navLink('/#einkauf', 'Einkauf', 'shopping')}
+          ${navLink('/#todos', 'To-dos', 'todos')}
+          ${auth.isAdmin ? navLink('/admin/users', 'Benutzer', 'users') : ''}
+        </nav>
+        <div class="account">
+          <span class="account-email" title="${escapeHtml(auth.email)}">${escapeHtml(auth.email)}</span>
+          <form method="post" action="/logout" class="inline-form">
+            <button type="submit" class="btn btn-ghost btn-small">Abmelden</button>
+          </form>
+        </div>
+      </div>
+    </header>`;
+}
+
+function layout({ title = 'Haushalt', bodyClass = '', auth = null, active = '', content, scripts = [] }) {
+  const isAuthed = Boolean(auth && auth.status === 'authorized');
+  const scriptTags = scripts
+    .map((src) => `<script src="${escapeHtml(src)}" defer></script>`)
+    .join('');
+  return `<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#2f6b4f">
+  <meta name="description" content="Einkaufsliste, To-dos und Erinnerungen für den Haushalt.">
+  <title>${escapeHtml(title)}</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Haushalt">
+  <link rel="stylesheet" href="/styles.css">
+  ${scriptTags}
+</head>
+<body class="${escapeHtml(bodyClass)}"
+      data-email="${escapeHtml(auth?.email || '')}"
+      data-admin="${isAuthed && auth.isAdmin ? '1' : '0'}">
+  ${isAuthed ? appHeader(auth, active) : simpleHeader()}
+  <noscript>
+    <div class="noscript-bar">Haushalt benötigt JavaScript für Anmeldung und Listen.</div>
+  </noscript>
+  ${content}
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>`;
+}
+
+function renderLogin({ auth = null, pendingEmail = '', ttlMinutes = 15 }) {
+  const hasPending = Boolean(pendingEmail);
+  const content = `
+    <main class="login-shell">
+      <section class="login-hero">
+        <div class="hero-mark">${icons.logo}</div>
+        <p class="eyebrow">Euer Haushalt, organisiert</p>
+        <h1>Nichts mehr doppelt kaufen.</h1>
+        <p class="hero-copy">
+          Eine gemeinsame Einkaufsliste, To-dos mit Datum und sanfte Erinnerungen,
+          wenn es Zeit wird. Alles an einem Ort, für alle im Haushalt.
+        </p>
+        <ul class="feature-list">
+          <li><span class="feature-icon">${icons.cart}</span><span><strong>Einkaufsliste</strong><br>Abhaken, Verlauf sammeln, Vorschläge bekommen.</span></li>
+          <li><span class="feature-icon">${icons.calendar}</span><span><strong>To-dos mit Datum</strong><br>Am richtigen Tag eine Benachrichtigung erhalten.</span></li>
+          <li><span class="feature-icon">${icons.users}</span><span><strong>Für den ganzen Haushalt</strong><br>Gemeinsam gepflegt, ohne Passwörter.</span></li>
+        </ul>
+      </section>
+
+      <section class="login-panel">
+        <div class="login-card">
+          <p class="eyebrow">Anmelden</p>
+          <h2>${hasPending ? 'Fast geschafft' : 'Willkommen zurück'}</h2>
+          ${
+            hasPending
+              ? `<div class="notice notice-info login-pending" role="status">
+                   <span class="notice-icon">${icons.mail}</span>
+                   <div><strong>Prüfe dein Postfach.</strong><br>
+                   Wir haben einen Anmelde-Link an <span class="nowrap">${escapeHtml(pendingEmail)}</span> geschickt.
+                   Diese Seite meldet dich automatisch an, sobald der Link geöffnet wurde.</div>
+                 </div>`
+              : `<p class="muted login-intro">Gib deine E-Mail-Adresse ein. Wenn sie freigeschaltet ist,
+                 schicken wir dir einen Link – kein Passwort nötig.</p>`
+          }
+
+          <form id="login-form" class="login-form" novalidate>
+            <label class="field">
+              <span>E-Mail-Adresse</span>
+              <input type="email" id="login-email" name="email" inputmode="email"
+                     autocomplete="email" placeholder="name@beispiel.de"
+                     value="${escapeHtml(pendingEmail)}" required>
+            </label>
+            <button type="submit" class="btn btn-primary btn-block" id="login-submit">
+              ${hasPending ? 'Link erneut senden' : 'Anmelde-Link senden'}
+            </button>
+            <div id="login-result" class="notice" role="status" aria-live="polite" hidden></div>
+          </form>
+
+          <p class="fineprint">Nur freigeschaltete Adressen erhalten einen Link. Er ist
+            ${ttlMinutes} Minuten gültig.</p>
+        </div>
+        <p class="login-footer">${icons.lock}<span>Kein Passwort. Nur ein Link in deinem Postfach.</span></p>
+      </section>
+    </main>`;
+
+  return layout({
+    title: 'Anmelden · Haushalt',
+    bodyClass: 'login-page',
+    auth,
+    content,
+    scripts: ['/login.js'],
+  });
+}
+
+function shoppingCard() {
+  return `
+    <section class="card list-card" id="einkauf" aria-labelledby="shopping-title">
+      <div class="card-head">
+        <span class="card-icon card-icon--green">${icons.cart}</span>
+        <div class="card-title">
+          <h2 id="shopping-title">Einkaufsliste</h2>
+          <p>Alles, was mit muss.</p>
+        </div>
+        <span class="count-badge" id="shopping-count" aria-label="Offene Artikel">–</span>
+      </div>
+
+      <form id="shopping-form" class="add-form" autocomplete="off">
+        <label class="sr-only" for="shopping-name">Artikel hinzufügen</label>
+        <input id="shopping-name" name="name" list="shopping-suggestions"
+               placeholder="z. B. Hafermilch" maxlength="200" required>
+        <datalist id="shopping-suggestions"></datalist>
+        <button type="submit" class="btn btn-primary btn-add">${icons.plus}<span>Hinzufügen</span></button>
+      </form>
+
+      <div id="shopping-active" class="item-list" aria-live="polite"></div>
+      <p id="shopping-empty" class="empty-state" hidden>Die Liste ist leer. Was fehlt?</p>
+
+      <div id="shopping-done-wrap" class="done-block" hidden>
+        <div class="section-label">
+          <span>Erledigt <span id="shopping-done-count"></span></span>
+          <button type="button" id="clear-shopping" class="btn btn-ghost btn-small">Aufräumen</button>
+        </div>
+        <div id="shopping-done" class="item-list item-list--done"></div>
+      </div>
+
+      <details class="history" id="shopping-history-wrap" hidden>
+        <summary>Zuletzt gekauft</summary>
+        <ul id="shopping-history" class="history-list"></ul>
+      </details>
+    </section>`;
+}
+
+function todoCard() {
+  return `
+    <section class="card list-card" id="todos" aria-labelledby="todos-title">
+      <div class="card-head">
+        <span class="card-icon card-icon--amber">${icons.list}</span>
+        <div class="card-title">
+          <h2 id="todos-title">To-dos</h2>
+          <p>Was wann dran ist.</p>
+        </div>
+        <span class="count-badge" id="todo-count" aria-label="Offene To-dos">–</span>
+      </div>
+
+      <form id="todo-form" class="add-form add-form--todo" autocomplete="off">
+        <label class="sr-only" for="todo-title">To-do hinzufügen</label>
+        <input id="todo-title" name="title" placeholder="z. B. Regal aufhängen" maxlength="300" required>
+        <label class="date-field">
+          <span class="sr-only">Fällig am</span>
+          <input type="date" id="todo-due" name="due_date">
+        </label>
+        <button type="submit" class="btn btn-primary btn-add">${icons.plus}<span>Hinzufügen</span></button>
+      </form>
+      <p class="form-hint form-hint--todo">Das Datum ist optional. Am Fälligkeitstag gibt es eine Erinnerung.</p>
+
+      <div id="todo-active" class="item-list" aria-live="polite"></div>
+      <p id="todo-empty" class="empty-state" hidden>Nichts offen. Sehr gut.</p>
+
+      <div id="todo-done-wrap" class="done-block" hidden>
+        <div class="section-label">
+          <span>Erledigt <span id="todo-done-count"></span></span>
+          <button type="button" id="clear-todos" class="btn btn-ghost btn-small">Aufräumen</button>
+        </div>
+        <div id="todo-done" class="item-list item-list--done"></div>
+      </div>
+    </section>`;
+}
+
+function pushCard() {
+  return `
+    <section class="push-card" id="push-card" aria-labelledby="push-title">
+      <span class="push-icon" id="push-icon">${icons.bell}</span>
+      <div class="push-copy">
+        <strong id="push-title">Erinnerungen</strong>
+        <p id="push-status">Benachrichtigungen werden geprüft …</p>
+      </div>
+      <div class="push-actions">
+        <button type="button" class="btn btn-secondary btn-small" id="push-enable" hidden>Benachrichtigungen aktivieren</button>
+        <button type="button" class="btn btn-ghost btn-small" id="push-test" hidden>Test senden</button>
+      </div>
+    </section>`;
+}
+
+function renderApp({ auth, timezone }) {
+  const hour = localHour(timezone);
+  const greeting = hour < 11 ? 'Guten Morgen' : hour < 18 ? 'Guten Tag' : 'Guten Abend';
+  const dateText = new Intl.DateTimeFormat('de-DE', {
+    timeZone: timezone,
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+  }).format(new Date());
+
+  const content = `
+    <main class="container app-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">${escapeHtml(dateText)}</p>
+          <h1>${greeting}.</h1>
+          <p class="muted">Hier ist der Stand für euren Haushalt.</p>
+        </div>
+      </section>
+
+      ${pushCard()}
+
+      <div class="dashboard-grid">
+        ${shoppingCard()}
+        ${todoCard()}
+      </div>
+
+      <footer class="app-footer">
+        <span>${icons.lock} Eure Daten liegen in einer SQLite-Datei.</span>
+        <a href="https://haushalt.co3d.eu">haushalt.co3d.eu</a>
+      </footer>
+    </main>
+
+    <div class="modal-backdrop" id="push-modal" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="push-modal-title">
+        <span class="modal-icon">${icons.bell}</span>
+        <h2 id="push-modal-title">Benachrichtigungen aktivieren?</h2>
+        <p>Darf <strong>haushalt.co3d.eu</strong> dir eine Erinnerung schicken, wenn ein To-do fällig ist?</p>
+        <p class="modal-note">Du kannst das jederzeit in den Browser-Einstellungen wieder ändern.</p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="push-modal-later">Später</button>
+          <button type="button" class="btn btn-primary" id="push-modal-enable">Erlauben</button>
+        </div>
+      </div>
+    </div>`;
+
+  return layout({
+    title: 'Haushalt',
+    bodyClass: 'app-page',
+    auth,
+    active: 'shopping',
+    content,
+    scripts: ['/app.js'],
+  });
+}
+
+function renderAdmin({ auth }) {
+  const content = `
+    <main class="container narrow app-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">Administration</p>
+          <h1>Benutzer & Freigaben</h1>
+          <p class="muted">Nur Adressen auf dieser Liste können sich anmelden.</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--green">${icons.users}</span>
+          <div class="card-title">
+            <h2>Freigeschaltete E-Mail-Adressen</h2>
+            <p>Mindestens ein Admin muss bestehen bleiben.</p>
+          </div>
+        </div>
+
+        <form id="user-form" class="add-form" autocomplete="off">
+          <label class="sr-only" for="user-email">E-Mail-Adresse</label>
+          <input type="email" id="user-email" name="email" placeholder="name@beispiel.de" required>
+          <label class="checkbox-label">
+            <input type="checkbox" id="user-admin">
+            <span>Admin</span>
+          </label>
+          <button type="submit" class="btn btn-primary btn-add">${icons.plus}<span>Hinzufügen</span></button>
+        </form>
+
+        <div class="table-wrap">
+          <table class="user-table">
+            <thead>
+              <tr><th>E-Mail</th><th>Rolle</th><th>Hinzugefügt</th><th><span class="sr-only">Aktionen</span></th></tr>
+            </thead>
+            <tbody id="user-rows">
+              <tr><td colspan="4" class="table-loading">Lade Benutzer …</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="admin-note">
+        <span>${icons.shield}</span>
+        <p>Der erste Admin wird beim Anlegen der Datenbank automatisch als
+        <strong>haushalt-admin@co3d.eu</strong> eingetragen.</p>
+      </div>
+    </main>`;
+
+  return layout({
+    title: 'Benutzer · Haushalt',
+    bodyClass: 'admin-page',
+    auth,
+    active: 'users',
+    content,
+    scripts: ['/admin.js'],
+  });
+}
+
+function renderMessagePage({ title, heading, message, linkHref = '/login', linkLabel = 'Zur Anmeldung' }) {
+  const content = `
+    <main class="container narrow message-main">
+      <section class="card message-card">
+        <span class="message-icon">${icons.lock}</span>
+        <p class="eyebrow">Haushalt</p>
+        <h1>${escapeHtml(heading)}</h1>
+        <p class="muted">${message}</p>
+        <a class="btn btn-primary" href="${escapeHtml(linkHref)}">${escapeHtml(linkLabel)}</a>
+      </section>
+    </main>`;
+  return layout({ title: `${title} · Haushalt`, bodyClass: 'message-page', content });
+}
+
+function renderForbidden() {
+  return renderMessagePage({
+    title: 'Kein Zugriff',
+    heading: 'Kein Zugriff',
+    message: 'Diese Seite ist nur für Admins freigeschaltet.',
+    linkHref: '/',
+    linkLabel: 'Zur Startseite',
+  });
+}
+
+function renderConfirmError(message) {
+  return renderMessagePage({
+    title: 'Link ungültig',
+    heading: 'Link ungültig oder abgelaufen',
+    message: escapeHtml(message),
+    linkHref: '/login',
+    linkLabel: 'Neuen Link anfordern',
+  });
+}
+
+module.exports = {
+  escapeHtml,
+  icons,
+  renderLogin,
+  renderApp,
+  renderAdmin,
+  renderForbidden,
+  renderConfirmError,
+  renderMessagePage,
+  formatGermanDate,
+};

@@ -10,7 +10,7 @@
             "type": "bind"
         }
     ],
-    "forwardPorts": [4291],
-    "postCreateCommand": "cd lobby && npm install",
+    "forwardPorts": [3000, 4291],
+    "postCreateCommand": "npm install",
     "postStartCommand": "opencode service set hostname 0.0.0.0 && opencode service set port 4291 && opencode service start"
 }

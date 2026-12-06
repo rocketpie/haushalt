@@ -1,0 +1,11 @@
+{
+  "baseUrl": "https://haushalt.co3d.eu",
+  "mail": {
+    "host": "smtp.mailbox.org",
+    "port": 465,
+    "secure": true,
+    "user": "haushalt-admin@co3d.eu",
+    "pass": "replace-with-mailbox-app-password",
+    "from": "Haushalt <haushalt-admin@co3d.eu>"
+  }
+}

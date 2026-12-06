@@ -1,0 +1,495 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { once } = require('node:events');
+const { afterEach, test } = require('node:test');
+
+const { createApp } = require('../src/app');
+const { buildConfig } = require('../src/config');
+const { Store } = require('../src/db');
+const { createReminderService } = require('../src/reminders');
+const { localDate } = require('../src/util');
+
+const silent = { info() {}, warn() {}, error() {} };
+
+function createJar() {
+  const jar = new Map();
+  return {
+    jar,
+    header() {
+      return [...jar.entries()].map(([name, value]) => `${name}=${value}`).join('; ');
+    },
+    update(response) {
+      const setCookies = response.headers.getSetCookie
+        ? response.headers.getSetCookie()
+        : response.headers.get('set-cookie')
+          ? [response.headers.get('set-cookie')]
+          : [];
+      for (const cookie of setCookies) {
+        const [pair, ...attributes] = cookie.split(';');
+        const index = pair.indexOf('=');
+        const name = pair.slice(0, index).trim();
+        const value = pair.slice(index + 1).trim();
+        const expired = attributes.some((attribute) => {
+          const [key, attrValue] = attribute.trim().split('=');
+          return key.toLowerCase() === 'max-age' && attrValue === '0';
+        });
+        if (expired) jar.delete(name);
+        else jar.set(name, value);
+      }
+    },
+  };
+}
+
+async function setup() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'haushalt-test-'));
+  const config = buildConfig({
+    NODE_ENV: 'test',
+    DATA_DIR: dir,
+    BASE_URL: '',
+    ADMIN_EMAIL: 'haushalt-admin@co3d.eu',
+    HOUSEHOLD_TIMEZONE: 'Europe/Berlin',
+    REMINDER_HOUR: '8',
+  });
+
+  const store = new Store({ dbPath: config.dbPath, adminEmail: config.adminEmail, logger: silent });
+
+  const sentEmails = [];
+  const mailer = {
+    configured: false,
+    async sendLoginEmail(message) {
+      sentEmails.push(message);
+      return { sent: false, configured: false };
+    },
+  };
+
+  const pushCalls = [];
+  const pushService = {
+    publicKey: 'test-public-key',
+    async sendToAll(payload) {
+      pushCalls.push({ payload });
+      return { sent: 1, failed: 0, total: 1 };
+    },
+    async sendToEmail(email, payload) {
+      pushCalls.push({ email, payload });
+      return { sent: 1, failed: 0, total: 1 };
+    },
+  };
+
+  const app = createApp({ store, config, mailer, pushService, logger: silent });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  function client() {
+    const cookies = createJar();
+    async function request(target, { method = 'GET', body, headers = {} } = {}) {
+      const url = target.startsWith('http') ? target : `${baseUrl}${target}`;
+      const requestHeaders = { ...headers };
+      if (cookies.jar.size > 0) requestHeaders.cookie = cookies.header();
+      if (body !== undefined) requestHeaders['content-type'] = 'application/json';
+
+      const response = await fetch(url, {
+        method,
+        headers: requestHeaders,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'manual',
+      });
+      cookies.update(response);
+
+      const contentType = response.headers.get('content-type') || '';
+      const data = contentType.includes('application/json')
+        ? await response.json()
+        : await response.text();
+      return { response, data, url };
+    }
+    return { request, cookies };
+  }
+
+  function lastEmailFor(email) {
+    return sentEmails.findLast((message) => message.to === email);
+  }
+
+  async function loginAs(apiClient, email) {
+    const request = await apiClient.request('/api/auth/request', {
+      method: 'POST',
+      body: { email },
+    });
+    assert.equal(request.response.status, 200);
+    const mail = lastEmailFor(email);
+    assert.ok(mail, `expected a magic link for ${email}`);
+    const confirm = await apiClient.request(mail.url);
+    assert.equal(confirm.response.status, 303);
+    return apiClient.request('/api/session');
+  }
+
+  async function close() {
+    await new Promise((resolve) => server.close(resolve));
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+
+  return { dir, config, store, mailer, sentEmails, pushService, pushCalls, baseUrl, client, loginAs, close };
+}
+
+const setups = [];
+afterEach(async () => {
+  while (setups.length) await setups.pop().close();
+});
+
+async function makeSetup() {
+  const context = await setup();
+  setups.push(context);
+  return context;
+}
+
+test('a new database contains exactly the seeded admin', async () => {
+  const { store } = await makeSetup();
+  const users = store.listUsers();
+  assert.equal(users.length, 1);
+  assert.equal(users[0].email, 'haushalt-admin@co3d.eu');
+  assert.equal(users[0].is_admin, true);
+  assert.equal(store.getMeta('schema_version'), '1');
+});
+
+test('magic link authorizes the browser token and logs the admin in', async () => {
+  const { store, client, sentEmails } = await makeSetup();
+  const api = client();
+
+  const unauth = await api.request('/api/shopping');
+  assert.equal(unauth.response.status, 401);
+
+  const request = await api.request('/api/auth/request', {
+    method: 'POST',
+    body: { email: 'haushalt-admin@co3d.eu' },
+  });
+  assert.equal(request.response.status, 200);
+  assert.match(request.response.headers.get('set-cookie') || '', /haushalt_session=/);
+  assert.equal(request.data.devLink !== undefined, true);
+
+  const pending = await api.request('/api/auth/status');
+  assert.equal(pending.data.status, 'pending');
+
+  const link = sentEmails.at(-1).url;
+  const confirm = await api.request(link);
+  assert.equal(confirm.response.status, 303);
+  assert.equal(confirm.response.headers.get('location'), '/?welcome=1');
+
+  const session = await api.request('/api/session');
+  assert.equal(session.response.status, 200);
+  assert.equal(session.data.email, 'haushalt-admin@co3d.eu');
+  assert.equal(session.data.isAdmin, true);
+
+  const token = store.getSession(api.cookies.jar.get('haushalt_session'));
+  assert.equal(token.status, 'authorized');
+
+  const confirmAgain = await api.request(link);
+  assert.equal(confirmAgain.response.status, 303);
+  assert.equal(confirmAgain.response.headers.get('location'), '/?welcome=1');
+
+  const logout = await api.request('/api/auth/logout', { method: 'POST' });
+  assert.equal(logout.response.status, 200);
+  const afterLogout = await api.request('/api/session');
+  assert.equal(afterLogout.response.status, 401);
+});
+
+test('a link opened in another browser authorizes the requesting browser token', async () => {
+  const { client, sentEmails } = await makeSetup();
+  const requestingBrowser = client();
+  const mailBrowser = client();
+
+  const request = await requestingBrowser.request('/api/auth/request', {
+    method: 'POST',
+    body: { email: 'haushalt-admin@co3d.eu' },
+  });
+  assert.equal(request.response.status, 200);
+
+  const pending = await requestingBrowser.request('/api/auth/status');
+  assert.equal(pending.data.status, 'pending');
+
+  const link = sentEmails.at(-1).url;
+  const confirm = await mailBrowser.request(link);
+  assert.equal(confirm.response.status, 200);
+  assert.match(confirm.data, /Anmeldung bestätigt/);
+
+  const authorized = await requestingBrowser.request('/api/auth/status');
+  assert.equal(authorized.data.status, 'authorized');
+
+  const session = await requestingBrowser.request('/api/session');
+  assert.equal(session.response.status, 200);
+
+  const otherBrowserSession = await mailBrowser.request('/api/session');
+  assert.equal(otherBrowserSession.response.status, 401);
+});
+
+test('unknown e-mail addresses get a generic answer and no mail', async () => {
+  const { client, sentEmails } = await makeSetup();
+  const api = client();
+
+  const before = sentEmails.length;
+  const request = await api.request('/api/auth/request', {
+    method: 'POST',
+    body: { email: 'nobody@example.org' },
+  });
+  assert.equal(request.response.status, 200);
+  assert.equal(request.data.ok, true);
+  assert.equal(request.data.devLink, undefined);
+  assert.equal(sentEmails.length, before);
+
+  const status = await api.request('/api/auth/status');
+  assert.equal(status.data.status, 'pending');
+});
+
+test('admins can edit the whitelist, normal users cannot, last admin is protected', async () => {
+  const { client, loginAs, store } = await makeSetup();
+  const admin = client();
+  await loginAs(admin, 'haushalt-admin@co3d.eu');
+
+  const added = await admin.request('/api/admin/users', {
+    method: 'POST',
+    body: { email: 'member@example.org' },
+  });
+  assert.equal(added.response.status, 201);
+  assert.equal(added.data.user.is_admin, false);
+
+  const member = client();
+  const memberSession = await loginAs(member, 'member@example.org');
+  assert.equal(memberSession.data.isAdmin, false);
+
+  const memberApi = await member.request('/api/admin/users');
+  assert.equal(memberApi.response.status, 403);
+  const memberPage = await member.request('/admin/users');
+  assert.equal(memberPage.response.status, 403);
+
+  const seededAdmin = store.findUserByEmail('haushalt-admin@co3d.eu');
+  const demote = await admin.request(`/api/admin/users/${seededAdmin.id}`, {
+    method: 'PATCH',
+    body: { is_admin: false },
+  });
+  assert.equal(demote.response.status, 409);
+
+  const remove = await admin.request(`/api/admin/users/${seededAdmin.id}`, { method: 'DELETE' });
+  assert.equal(remove.response.status, 409);
+
+  const promote = await admin.request(`/api/admin/users/${added.data.user.id}`, {
+    method: 'PATCH',
+    body: { is_admin: true },
+  });
+  assert.equal(promote.response.status, 200);
+  assert.equal(promote.data.user.is_admin, true);
+});
+
+test('shopping items record purchases and feed the history/suggestions', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const added = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Hafermilch' },
+  });
+  assert.equal(added.response.status, 201);
+  assert.equal(added.data.item.name, 'Hafermilch');
+
+  const duplicate = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'hafermilch' },
+  });
+  assert.equal(duplicate.response.status, 200);
+  assert.equal(duplicate.data.created, false);
+
+  const purchased = await api.request(`/api/shopping/${added.data.item.id}`, {
+    method: 'PATCH',
+    body: { purchased: true },
+  });
+  assert.equal(purchased.response.status, 200);
+  assert.ok(purchased.data.item.purchased_on);
+
+  const list = await api.request('/api/shopping');
+  assert.equal(list.data.active.length, 0);
+  assert.equal(list.data.completed.length, 1);
+  assert.equal(list.data.history.length, 1);
+  assert.equal(list.data.history[0].name, 'Hafermilch');
+  assert.ok(list.data.suggestions.includes('Hafermilch'));
+
+  const reopened = await api.request(`/api/shopping/${added.data.item.id}`, {
+    method: 'PATCH',
+    body: { purchased: false },
+  });
+  assert.equal(reopened.response.status, 200);
+  assert.equal(reopened.data.item.purchased_at, null);
+
+  const afterReopen = await api.request('/api/shopping');
+  assert.equal(afterReopen.data.history.length, 0);
+
+  await api.request(`/api/shopping/${added.data.item.id}`, {
+    method: 'PATCH',
+    body: { purchased: true },
+  });
+  const cleared = await api.request('/api/shopping/clear', { method: 'POST' });
+  assert.equal(cleared.response.status, 200);
+  assert.equal(cleared.data.removed, 1);
+
+  const afterClear = await api.request('/api/shopping');
+  assert.equal(afterClear.data.completed.length, 0);
+  assert.equal(afterClear.data.history.length, 1);
+});
+
+test('todos accept dates and keep completion history', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const invalid = await api.request('/api/todos', {
+    method: 'POST',
+    body: { title: 'Kaputt', due_date: '2026-02-31' },
+  });
+  assert.equal(invalid.response.status, 400);
+
+  const added = await api.request('/api/todos', {
+    method: 'POST',
+    body: { title: 'Regal aufhängen', due_date: '2026-12-20' },
+  });
+  assert.equal(added.response.status, 201);
+  assert.equal(added.data.todo.due_date, '2026-12-20');
+
+  const completed = await api.request(`/api/todos/${added.data.todo.id}`, {
+    method: 'PATCH',
+    body: { completed: true },
+  });
+  assert.equal(completed.response.status, 200);
+  assert.ok(completed.data.todo.completed_at);
+
+  const list = await api.request('/api/todos');
+  assert.equal(list.data.open.length, 0);
+  assert.equal(list.data.completed.length, 1);
+  assert.equal(list.data.history.length, 1);
+
+  const reopened = await api.request(`/api/todos/${added.data.todo.id}`, {
+    method: 'PATCH',
+    body: { completed: false },
+  });
+  assert.equal(reopened.response.status, 200);
+  assert.equal(reopened.data.todo.completed_at, null);
+
+  const afterReopen = await api.request('/api/todos');
+  assert.equal(afterReopen.data.history.length, 0);
+
+  const changedDate = await api.request(`/api/todos/${added.data.todo.id}`, {
+    method: 'PATCH',
+    body: { due_date: null },
+  });
+  assert.equal(changedDate.response.status, 200);
+  assert.equal(changedDate.data.todo.due_date, null);
+});
+
+test('due todos produce exactly one reminder at the configured hour', async () => {
+  const { store, config, pushService, pushCalls } = await makeSetup();
+  const reminders = createReminderService({ store, pushService, config, logger: silent });
+
+  const noon = new Date('2026-12-05T12:00:00Z');
+  const today = localDate('Europe/Berlin', noon);
+
+  const overdue = store.addTodo({
+    title: 'Überfällig',
+    dueDate: '2026-12-04',
+    email: 'haushalt-admin@co3d.eu',
+  });
+  const future = store.addTodo({
+    title: 'Zukunft',
+    dueDate: '2026-12-06',
+    email: 'haushalt-admin@co3d.eu',
+  });
+
+  const first = await reminders.checkNow(noon);
+  assert.equal(first.checked, 1);
+  assert.equal(pushCalls.length, 1);
+  assert.match(pushCalls[0].payload.body, /Überfällig/);
+  assert.ok(store.getTodo(overdue.id).reminded_at);
+  assert.equal(store.getTodo(future.id).reminded_at, null);
+
+  const second = await reminders.checkNow(noon);
+  assert.equal(second.checked, 0);
+  assert.equal(pushCalls.length, 1);
+
+  const early = new Date('2026-12-05T05:30:00Z'); // 06:30 in Berlin
+  const dueToday = store.addTodo({
+    title: 'Heute',
+    dueDate: localDate('Europe/Berlin', early),
+    email: 'haushalt-admin@co3d.eu',
+  });
+  const beforeEight = await reminders.checkNow(early);
+  assert.equal(beforeEight.checked, 0);
+  assert.equal(store.getTodo(dueToday.id).reminded_at, null);
+
+  const afterEight = new Date('2026-12-05T07:30:00Z'); // 08:30 in Berlin
+  const atEight = await reminders.checkNow(afterEight);
+  assert.equal(atEight.checked, 1);
+  assert.equal(pushCalls.length, 2);
+  assert.ok(store.getTodo(dueToday.id).reminded_at);
+});
+
+test('push subscriptions are stored and test notifications use them', async () => {
+  const { client, loginAs, store, pushCalls } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const config = await api.request('/api/push/config');
+  assert.equal(config.response.status, 200);
+  assert.equal(config.data.publicKey, 'test-public-key');
+
+  const subscribe = await api.request('/api/push/subscribe', {
+    method: 'POST',
+    body: {
+      subscription: {
+        endpoint: 'https://push.example.org/subscription/1',
+        keys: { p256dh: 'key', auth: 'secret' },
+      },
+    },
+  });
+  assert.equal(subscribe.response.status, 200);
+  assert.equal(store.listPushSubscriptions().length, 1);
+
+  const testPush = await api.request('/api/push/test', { method: 'POST' });
+  assert.equal(testPush.response.status, 200);
+  assert.equal(testPush.data.sent, 1);
+  assert.equal(pushCalls.length, 1);
+
+  const unsubscribe = await api.request('/api/push/unsubscribe', {
+    method: 'POST',
+    body: { endpoint: 'https://push.example.org/subscription/1' },
+  });
+  assert.equal(unsubscribe.response.status, 200);
+  assert.equal(store.listPushSubscriptions().length, 0);
+});
+
+test('health reports mail configuration and SMTP_PASS_B64 decodes', async () => {
+  const { client } = await makeSetup();
+  const health = await client().request('/healthz');
+  assert.equal(health.response.status, 200);
+  assert.equal(health.data.ok, true);
+  assert.equal(health.data.mail, false);
+  assert.equal(health.data.revision, null);
+
+  const config = buildConfig({
+    NODE_ENV: 'test',
+    SMTP_PASS_B64: Buffer.from('p@ss word').toString('base64'),
+  });
+  assert.equal(config.mail.pass, 'p@ss word');
+});
+
+test('mutating requests with a foreign origin are rejected', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const rejected = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Test' },
+    headers: { origin: 'https://evil.example.org' },
+  });
+  assert.equal(rejected.response.status, 403);
+});

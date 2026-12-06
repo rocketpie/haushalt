@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "name": "haushalt",
+  "port": 8080,
+  "domains": ["haushalt.co3d.eu"],
+  "runAs": "1000:1000",
+  "runtime": {
+    "memory": "256m",
+    "pids": 128,
+    "readOnly": false
+  }
+}

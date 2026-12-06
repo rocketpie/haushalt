@@ -1,0 +1,758 @@
+'use strict';
+
+const path = require('node:path');
+const express = require('express');
+
+const {
+  addDays,
+  addMinutes,
+  isValidDateString,
+  isValidEmail,
+  localDate,
+  normalizeEmail,
+  nowIso,
+  randomToken,
+  sha256,
+  truncate,
+} = require('./util');
+const {
+  renderAdmin,
+  renderApp,
+  renderConfirmError,
+  renderForbidden,
+  renderLogin,
+  renderMessagePage,
+} = require('./views');
+
+const DAY_MS = 86_400_000;
+
+function parseCookies(header) {
+  const cookies = {};
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=');
+    if (index < 0) continue;
+    const name = part.slice(0, index).trim();
+    if (!name) continue;
+    let value = part.slice(index + 1).trim();
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // Keep the raw value if it is not valid percent encoding.
+    }
+    cookies[name] = value;
+  }
+  return cookies;
+}
+
+function setSessionCookie(res, config, rawToken) {
+  res.cookie(config.cookieName, rawToken, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: config.cookieSecure,
+    path: '/',
+    maxAge: config.sessionDays * DAY_MS,
+  });
+}
+
+function clearSessionCookie(res, config) {
+  res.clearCookie(config.cookieName, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: config.cookieSecure,
+    path: '/',
+  });
+}
+
+function publicBaseUrl(req, config) {
+  if (config.baseUrl) return config.baseUrl;
+  const host = req.get('host');
+  return host ? `${req.protocol}://${host}` : `http://localhost:${config.port}`;
+}
+
+function securityHeaders(config) {
+  return (req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'notifications=(self), geolocation=(), camera=(), microphone=()',
+    );
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader(
+      'Content-Security-Policy',
+      [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "connect-src 'self'",
+        "manifest-src 'self'",
+        "worker-src 'self'",
+        "frame-ancestors 'none'",
+        "base-uri 'none'",
+        "form-action 'self'",
+      ].join('; '),
+    );
+    if (config.cookieSecure) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  };
+}
+
+function attachSession(store, config) {
+  return (req, res, next) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawToken = cookies[config.cookieName];
+    req.sessionRawToken = null;
+    req.auth = null;
+
+    if (rawToken) {
+      const session = store.getSession(rawToken);
+      if (session) {
+        req.auth = session;
+        req.sessionRawToken = rawToken;
+      } else {
+        clearSessionCookie(res, config);
+      }
+    }
+    next();
+  };
+}
+
+function sameOrigin(config) {
+  return (req, res, next) => {
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+
+    if (req.get('sec-fetch-site') === 'cross-site') {
+      return res.status(403).json({ error: 'Ungültige Anfrage.' });
+    }
+
+    const origin = req.get('origin');
+    if (!origin) return next();
+
+    let originHost;
+    try {
+      originHost = new URL(origin).host;
+    } catch {
+      return res.status(403).json({ error: 'Ungültige Anfrage.' });
+    }
+
+    const allowedHosts = new Set();
+    if (req.get('host')) allowedHosts.add(req.get('host'));
+    if (config.baseUrl) {
+      try {
+        allowedHosts.add(new URL(config.baseUrl).host);
+      } catch {
+        // Ignore a malformed BASE_URL here; startup validation is separate.
+      }
+    }
+    if (!allowedHosts.has(originHost)) {
+      return res.status(403).json({ error: 'Ungültige Anfrage.' });
+    }
+    next();
+  };
+}
+
+function createRateLimiter() {
+  const buckets = new Map();
+
+  function hit(key, limit, windowMs) {
+    const now = Date.now();
+    const bucket = buckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      return { allowed: true, retryAfter: 0 };
+    }
+    if (bucket.count >= limit) {
+      return { allowed: false, retryAfter: Math.ceil((bucket.resetAt - now) / 1000) };
+    }
+    bucket.count += 1;
+    return { allowed: true, retryAfter: 0 };
+  }
+
+  const cleanup = setInterval(() => {
+    const now = Date.now();
+    for (const [key, bucket] of buckets) {
+      if (bucket.resetAt <= now) buckets.delete(key);
+    }
+  }, 10 * 60_000);
+  cleanup.unref?.();
+
+  return { hit };
+}
+
+function requireApiAuth(req, res, next) {
+  if (!req.auth || req.auth.status !== 'authorized') {
+    return res.status(401).json({ error: 'Bitte melde dich an.' });
+  }
+  next();
+}
+
+function requireApiAdmin(req, res, next) {
+  if (!req.auth || req.auth.status !== 'authorized') {
+    return res.status(401).json({ error: 'Bitte melde dich an.' });
+  }
+  if (!req.auth.isAdmin) {
+    return res.status(403).json({ error: 'Nur Admins dürfen das.' });
+  }
+  next();
+}
+
+function createApp({ store, config, mailer, pushService, logger = console }) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', config.trustProxy);
+
+  const limiter = createRateLimiter();
+
+  app.use(securityHeaders(config));
+  app.use(
+    express.static(path.join(config.root, 'public'), {
+      etag: true,
+      maxAge: config.isProduction ? '1h' : 0,
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('sw.js') || filePath.endsWith('manifest.webmanifest')) {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    }),
+  );
+  app.use(express.json({ limit: '64kb' }));
+  app.use(express.urlencoded({ extended: false, limit: '32kb' }));
+  app.use((req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+  app.use(attachSession(store, config));
+  app.use(sameOrigin(config));
+
+  app.get('/healthz', (req, res) => {
+    res.json({
+      ok: true,
+      time: nowIso(),
+      mail: Boolean(mailer.configured),
+      revision: config.deployRevision || null,
+    });
+  });
+
+  // ---------------------------------------------------------------- pages
+
+  app.get('/', (req, res) => {
+    if (req.auth?.status === 'authorized') {
+      return res.send(renderApp({ auth: req.auth, timezone: config.timezone }));
+    }
+    res.send(
+      renderLogin({
+        auth: req.auth,
+        pendingEmail: req.auth?.status === 'pending' ? req.auth.email : '',
+        ttlMinutes: config.loginTtlMinutes,
+      }),
+    );
+  });
+
+  app.get('/login', (req, res) => {
+    if (req.auth?.status === 'authorized') return res.redirect('/');
+    res.send(
+      renderLogin({
+        auth: req.auth,
+        pendingEmail: req.auth?.status === 'pending' ? req.auth.email : '',
+        ttlMinutes: config.loginTtlMinutes,
+      }),
+    );
+  });
+
+  app.post('/logout', (req, res) => {
+    if (req.auth) store.deleteLoginToken(req.auth.id);
+    clearSessionCookie(res, config);
+    res.redirect(303, '/login');
+  });
+
+  app.get('/admin/users', (req, res) => {
+    if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
+    if (!req.auth.isAdmin) return res.status(403).send(renderForbidden());
+    res.send(renderAdmin({ auth: req.auth }));
+  });
+
+  app.get('/auth/confirm', (req, res) => {
+    const code = typeof req.query.c === 'string' ? req.query.c : '';
+    if (!code || code.length > 200) {
+      return res.status(400).send(renderConfirmError('Der Bestätigungscode fehlt.'));
+    }
+
+    const confirmation = store.findConfirmation(sha256(code));
+    if (!confirmation) {
+      return res.status(400).send(renderConfirmError('Dieser Anmelde-Link ist unbekannt.'));
+    }
+
+    const now = new Date();
+    const stamp = nowIso(now);
+    if (confirmation.confirmation_expires_at <= stamp || confirmation.token_expires_at <= stamp) {
+      return res
+        .status(400)
+        .send(renderConfirmError('Dieser Anmelde-Link ist abgelaufen. Bitte fordere einen neuen an.'));
+    }
+
+    const user = store.findUserByEmail(confirmation.token_email);
+    if (!user) {
+      store.deleteLoginToken(confirmation.token_id);
+      return res
+        .status(403)
+        .send(renderConfirmError('Diese E-Mail-Adresse ist nicht mehr freigeschaltet.'));
+    }
+
+    const isSameBrowser = Boolean(req.auth && req.auth.id === confirmation.token_id);
+
+    if (confirmation.used_at) {
+      if (isSameBrowser && confirmation.token_status === 'authorized') {
+        setSessionCookie(res, config, req.sessionRawToken);
+        return res.redirect(303, '/?welcome=1');
+      }
+      return res.status(409).send(
+        renderMessagePage({
+          title: 'Link bereits verwendet',
+          heading: 'Dieser Link wurde schon verwendet',
+          message:
+            'Die Anmeldung wurde bereits bestätigt. Öffne <strong>haushalt.co3d.eu</strong> in dem Browser, in dem du den Link angefordert hast – dort bist du angemeldet. Falls nicht, fordere einen neuen Link an.',
+          linkHref: '/login',
+          linkLabel: 'Neuen Link anfordern',
+        }),
+      );
+    }
+
+    if (confirmation.token_status === 'revoked') {
+      return res
+        .status(403)
+        .send(renderConfirmError('Diese Anmeldung wurde widerrufen. Bitte fordere einen neuen Link an.'));
+    }
+
+    store.markConfirmationUsed(confirmation.confirmation_id);
+    store.authorizeLoginToken(
+      confirmation.token_id,
+      nowIso(addDays(now, config.sessionDays)),
+    );
+
+    if (isSameBrowser) {
+      setSessionCookie(res, config, req.sessionRawToken);
+      return res.redirect(303, '/?welcome=1');
+    }
+
+    // The token belongs to the browser that requested the link. The browser
+    // that opens the e-mail may be a different one; it must not silently
+    // receive the session.
+    return res.status(200).send(
+      renderMessagePage({
+        title: 'Bestätigt',
+        heading: 'Anmeldung bestätigt',
+        message:
+          'Der Browser, in dem du den Link angefordert hast, ist jetzt angemeldet. Du kannst zu ihm zurückkehren. Diese Ansicht stammt aus einem anderen Browser.',
+        linkHref: '/',
+        linkLabel: 'Zu Haushalt',
+      }),
+    );
+  });
+
+  // ------------------------------------------------------------------ auth API
+
+  app.get('/api/auth/status', (req, res) => {
+    if (req.auth?.status === 'authorized') {
+      return res.json({ status: 'authorized', email: req.auth.email, isAdmin: req.auth.isAdmin });
+    }
+    if (req.auth?.status === 'pending') {
+      return res.json({ status: 'pending', email: req.auth.email });
+    }
+    res.json({ status: 'none' });
+  });
+
+  app.get('/api/session', (req, res) => {
+    if (!req.auth || req.auth.status !== 'authorized') {
+      return res.status(401).json({ error: 'Nicht angemeldet.' });
+    }
+    res.json({ email: req.auth.email, isAdmin: req.auth.isAdmin });
+  });
+
+  app.post('/api/auth/request', async (req, res) => {
+    const email = normalizeEmail(req.body?.email);
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Bitte gib eine gültige E-Mail-Adresse ein.' });
+    }
+
+    if (req.auth?.status === 'authorized') {
+      return res.json({
+        ok: true,
+        alreadyAuthenticated: true,
+        message: 'Du bist bereits angemeldet.',
+      });
+    }
+
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const perEmail = limiter.hit(`email:${ip}:${email}`, 5, 15 * 60_000);
+    const perIp = limiter.hit(`ip:${ip}`, 30, 15 * 60_000);
+    if (!perEmail.allowed || !perIp.allowed) {
+      const retryAfter = Math.max(perEmail.retryAfter, perIp.retryAfter, 60);
+      res.setHeader('Retry-After', String(retryAfter));
+      return res.status(429).json({
+        error: 'Zu viele Anfragen. Bitte warte einen Moment und versuche es dann erneut.',
+      });
+    }
+
+    if (req.auth?.status === 'pending') {
+      store.deleteLoginToken(req.auth.id);
+    }
+
+    const now = new Date();
+    const expiresAt = nowIso(addMinutes(now, config.loginTtlMinutes));
+    const rawToken = randomToken(32);
+    const tokenId = store.createLoginToken({
+      tokenHash: sha256(rawToken),
+      email,
+      expiresAt,
+    });
+    setSessionCookie(res, config, rawToken);
+
+    let devLink = null;
+    const user = store.findUserByEmail(email);
+    if (user) {
+      const code = randomToken(32);
+      store.createConfirmation({
+        loginTokenId: tokenId,
+        codeHash: sha256(code),
+        expiresAt,
+      });
+      const url = `${publicBaseUrl(req, config)}/auth/confirm?c=${encodeURIComponent(code)}`;
+      const delivery = mailer.sendLoginEmail({
+        to: user.email,
+        url,
+        expiresMinutes: config.loginTtlMinutes,
+      });
+      if (config.exposeMagicLink) {
+        await delivery;
+        devLink = url;
+      } else {
+        // Do not make the response timing depend on SMTP latency (and thus on
+        // whether the address is whitelisted).
+        delivery.catch((error) => logger.error?.(`[mail] ${error.message}`));
+      }
+    }
+
+    store.cleanupExpired();
+
+    res.json({
+      ok: true,
+      pending: true,
+      message: 'Wenn die Adresse freigeschaltet ist, ist der Anmelde-Link unterwegs.',
+      ...(devLink ? { devLink } : {}),
+    });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    if (req.auth) store.deleteLoginToken(req.auth.id);
+    clearSessionCookie(res, config);
+    res.json({ ok: true });
+  });
+
+  // --------------------------------------------------------------- shopping API
+
+  app.get('/api/shopping', requireApiAuth, (req, res) => {
+    const items = store.listShoppingItems();
+    res.json({
+      active: items.filter((item) => item.purchased_at === null),
+      completed: items.filter((item) => item.purchased_at !== null),
+      history: store.shoppingHistory(20),
+      suggestions: store.shoppingSuggestions(100),
+      today: localDate(config.timezone),
+    });
+  });
+
+  app.post('/api/shopping', requireApiAuth, (req, res) => {
+    const name = truncate(req.body?.name, 200);
+    if (!name) return res.status(400).json({ error: 'Bitte gib einen Artikel ein.' });
+
+    const { item, created } = store.addShoppingItem({ name, email: req.auth.email });
+    res.status(created ? 201 : 200).json({ item, created });
+  });
+
+  app.patch('/api/shopping/:id', requireApiAuth, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültiger Artikel.' });
+    }
+    if (typeof req.body?.purchased !== 'boolean') {
+      return res.status(400).json({ error: 'Ungültiger Status.' });
+    }
+
+    const item = store.setShoppingPurchased({
+      id,
+      purchased: req.body.purchased,
+      email: req.auth.email,
+      timezone: config.timezone,
+    });
+    if (!item) return res.status(404).json({ error: 'Artikel nicht gefunden.' });
+    res.json({ item });
+  });
+
+  app.delete('/api/shopping/:id', requireApiAuth, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültiger Artikel.' });
+    }
+    if (!store.deleteShoppingItem(id)) {
+      return res.status(404).json({ error: 'Artikel nicht gefunden.' });
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/shopping/clear', requireApiAuth, (req, res) => {
+    res.json({ ok: true, removed: store.clearPurchasedShoppingItems() });
+  });
+
+  // ------------------------------------------------------------------ todo API
+
+  app.get('/api/todos', requireApiAuth, (req, res) => {
+    const todos = store.listTodos();
+    res.json({
+      open: todos.filter((todo) => todo.completed_at === null),
+      completed: todos.filter((todo) => todo.completed_at !== null),
+      history: store.todoHistory(20),
+      today: localDate(config.timezone),
+    });
+  });
+
+  app.post('/api/todos', requireApiAuth, (req, res) => {
+    const title = truncate(req.body?.title, 300);
+    if (!title) return res.status(400).json({ error: 'Bitte gib ein To-do ein.' });
+
+    let dueDate = req.body?.due_date;
+    if (dueDate === undefined || dueDate === null || dueDate === '') {
+      dueDate = null;
+    } else if (!isValidDateString(dueDate)) {
+      return res.status(400).json({ error: 'Bitte gib ein gültiges Datum an.' });
+    }
+
+    const todo = store.addTodo({ title, dueDate, email: req.auth.email });
+    res.status(201).json({ todo });
+  });
+
+  app.patch('/api/todos/:id', requireApiAuth, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültiges To-do.' });
+    }
+
+    const patch = {};
+    if (req.body?.completed !== undefined) {
+      if (typeof req.body.completed !== 'boolean') {
+        return res.status(400).json({ error: 'Ungültiger Status.' });
+      }
+      patch.completed = req.body.completed;
+    }
+    if (req.body?.title !== undefined) {
+      const title = truncate(req.body.title, 300);
+      if (!title) return res.status(400).json({ error: 'Der Titel darf nicht leer sein.' });
+      patch.title = title;
+    }
+    if (req.body?.due_date !== undefined) {
+      if (req.body.due_date === null || req.body.due_date === '') {
+        patch.dueDate = null;
+      } else if (!isValidDateString(req.body.due_date)) {
+        return res.status(400).json({ error: 'Bitte gib ein gültiges Datum an.' });
+      } else {
+        patch.dueDate = req.body.due_date;
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      return res.status(400).json({ error: 'Keine Änderungen angegeben.' });
+    }
+
+    const todo = store.updateTodo({
+      id,
+      title: patch.title,
+      dueDate: patch.dueDate,
+      completed: patch.completed,
+      email: req.auth.email,
+      timezone: config.timezone,
+    });
+    if (!todo) return res.status(404).json({ error: 'To-do nicht gefunden.' });
+    res.json({ todo });
+  });
+
+  app.delete('/api/todos/:id', requireApiAuth, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültiges To-do.' });
+    }
+    if (!store.deleteTodo(id)) return res.status(404).json({ error: 'To-do nicht gefunden.' });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/todos/clear', requireApiAuth, (req, res) => {
+    res.json({ ok: true, removed: store.clearCompletedTodos() });
+  });
+
+  // ------------------------------------------------------------------ push API
+
+  app.get('/api/push/config', requireApiAuth, (req, res) => {
+    res.json({ enabled: true, publicKey: pushService.publicKey });
+  });
+
+  app.post('/api/push/subscribe', requireApiAuth, (req, res) => {
+    const subscription = req.body?.subscription || req.body;
+    const endpoint = subscription?.endpoint;
+    const p256dh = subscription?.keys?.p256dh;
+    const auth = subscription?.keys?.auth;
+
+    if (
+      typeof endpoint !== 'string' ||
+      !endpoint.startsWith('https://') ||
+      endpoint.length > 2048 ||
+      typeof p256dh !== 'string' ||
+      typeof auth !== 'string'
+    ) {
+      return res.status(400).json({ error: 'Ungültiges Push-Abonnement.' });
+    }
+
+    store.upsertPushSubscription({
+      endpoint,
+      p256dh,
+      auth,
+      email: req.auth.email,
+      userAgent: req.get('user-agent'),
+    });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/unsubscribe', requireApiAuth, (req, res) => {
+    const endpoint = req.body?.endpoint;
+    if (typeof endpoint !== 'string' || !endpoint) {
+      return res.status(400).json({ error: 'Ungültiges Push-Abonnement.' });
+    }
+    store.deletePushSubscriptionByEndpoint(endpoint, req.auth.email);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/push/test', requireApiAuth, async (req, res) => {
+    const result = await pushService.sendToEmail(req.auth.email, {
+      title: 'Haushalt · Test',
+      body: 'Benachrichtigungen funktionieren. Bis zur nächsten Erinnerung!',
+      url: '/',
+      tag: 'haushalt-test',
+    });
+    if (result.total === 0) {
+      return res.status(409).json({ error: 'Für dieses Konto ist noch kein Push-Abonnement aktiv.' });
+    }
+    res.json({ ok: true, ...result });
+  });
+
+  // ----------------------------------------------------------------- admin API
+
+  app.get('/api/admin/users', requireApiAdmin, (req, res) => {
+    res.json({ users: store.listUsers() });
+  });
+
+  app.post('/api/admin/users', requireApiAdmin, (req, res) => {
+    const email = normalizeEmail(req.body?.email);
+    if (!isValidEmail(email)) {
+      return res.status(400).json({ error: 'Bitte gib eine gültige E-Mail-Adresse ein.' });
+    }
+    if (store.findUserByEmail(email)) {
+      return res.status(409).json({ error: 'Diese Adresse ist bereits freigeschaltet.' });
+    }
+    const user = store.addUser(email, req.body?.is_admin === true);
+    res.status(201).json({ user });
+  });
+
+  app.patch('/api/admin/users/:id', requireApiAdmin, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültiger Benutzer.' });
+    }
+    if (typeof req.body?.is_admin !== 'boolean') {
+      return res.status(400).json({ error: 'Ungültige Rolle.' });
+    }
+
+    const user = store.getUserById(id);
+    if (!user) return res.status(404).json({ error: 'Benutzer nicht gefunden.' });
+    if (user.is_admin && req.body.is_admin === false && store.countAdmins() <= 1) {
+      return res.status(409).json({ error: 'Mindestens ein Admin muss bestehen bleiben.' });
+    }
+
+    res.json({ user: store.setUserAdmin(id, req.body.is_admin) });
+  });
+
+  app.delete('/api/admin/users/:id', requireApiAdmin, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültiger Benutzer.' });
+    }
+    const user = store.getUserById(id);
+    if (!user) return res.status(404).json({ error: 'Benutzer nicht gefunden.' });
+    if (user.is_admin && store.countAdmins() <= 1) {
+      return res.status(409).json({ error: 'Der letzte Admin kann nicht entfernt werden.' });
+    }
+
+    store.removeUser(id);
+    res.json({ ok: true });
+  });
+
+  // ---------------------------------------------------------------- fallbacks
+
+  app.use((req, res) => {
+    if (req.path.startsWith('/api/')) {
+      return res.status(404).json({ error: 'Nicht gefunden.' });
+    }
+    res.status(404).send(
+      renderMessagePage({
+        title: 'Nicht gefunden',
+        heading: 'Seite nicht gefunden',
+        message: 'Diese Seite gibt es nicht.',
+        linkHref: '/',
+        linkLabel: 'Zur Startseite',
+      }),
+    );
+  });
+
+  app.use((error, req, res, next) => {
+    if (res.headersSent) return next(error);
+    if (error?.type === 'entity.parse.failed' || error?.type === 'entity.too.large') {
+      if (req.path.startsWith('/api/')) {
+        return res.status(400).json({ error: 'Ungültige Anfrage.' });
+      }
+      return res.status(400).send(
+        renderMessagePage({
+          title: 'Ungültige Anfrage',
+          heading: 'Ungültige Anfrage',
+          message: 'Die Anfrage konnte nicht verarbeitet werden.',
+          linkHref: '/',
+          linkLabel: 'Zur Startseite',
+        }),
+      );
+    }
+
+    logger.error?.(`[app] ${error?.stack || error}`);
+    if (req.path.startsWith('/api/')) {
+      return res.status(500).json({ error: 'Interner Fehler.' });
+    }
+    res.status(500).send(
+      renderMessagePage({
+        title: 'Fehler',
+        heading: 'Da ist etwas schiefgelaufen',
+        message: 'Bitte versuche es später noch einmal.',
+        linkHref: '/',
+        linkLabel: 'Zur Startseite',
+      }),
+    );
+  });
+
+  return app;
+}
+
+module.exports = {
+  createApp,
+  parseCookies,
+  publicBaseUrl,
+  setSessionCookie,
+  clearSessionCookie,
+};

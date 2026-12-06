@@ -1,0 +1,96 @@
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  email      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  is_admin   INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0, 1)),
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_tokens (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash    TEXT NOT NULL UNIQUE,
+  email         TEXT NOT NULL COLLATE NOCASE,
+  status        TEXT NOT NULL DEFAULT 'pending'
+                CHECK (status IN ('pending', 'authorized', 'revoked')),
+  created_at    TEXT NOT NULL,
+  expires_at    TEXT NOT NULL,
+  authorized_at TEXT,
+  last_seen_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS login_tokens_email_idx ON login_tokens (email);
+CREATE INDEX IF NOT EXISTS login_tokens_expiry_idx ON login_tokens (expires_at);
+
+CREATE TABLE IF NOT EXISTS login_confirmations (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  login_token_id  INTEGER NOT NULL REFERENCES login_tokens (id) ON DELETE CASCADE,
+  code_hash       TEXT NOT NULL UNIQUE,
+  created_at      TEXT NOT NULL,
+  expires_at      TEXT NOT NULL,
+  used_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS login_confirmations_token_idx
+  ON login_confirmations (login_token_id);
+
+CREATE TABLE IF NOT EXISTS shopping_items (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT NOT NULL,
+  created_by   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  purchased_at TEXT,
+  purchased_by TEXT,
+  purchased_on TEXT
+);
+CREATE INDEX IF NOT EXISTS shopping_items_active_idx
+  ON shopping_items (purchased_at, created_at);
+
+CREATE TABLE IF NOT EXISTS shopping_history (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id      INTEGER REFERENCES shopping_items (id) ON DELETE SET NULL,
+  name         TEXT NOT NULL,
+  purchased_on TEXT NOT NULL,
+  purchased_at TEXT NOT NULL,
+  purchased_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shopping_history_name_idx ON shopping_history (name);
+CREATE INDEX IF NOT EXISTS shopping_history_date_idx ON shopping_history (purchased_on);
+
+CREATE TABLE IF NOT EXISTS todos (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  title        TEXT NOT NULL,
+  due_date     TEXT,
+  created_by   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  completed_at TEXT,
+  completed_by TEXT,
+  reminded_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS todos_open_idx ON todos (completed_at, due_date);
+CREATE INDEX IF NOT EXISTS todos_reminder_idx ON todos (due_date, reminded_at);
+
+CREATE TABLE IF NOT EXISTS todo_history (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  todo_id      INTEGER REFERENCES todos (id) ON DELETE SET NULL,
+  title        TEXT NOT NULL,
+  completed_on TEXT NOT NULL,
+  completed_at TEXT NOT NULL,
+  completed_by TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS todo_history_date_idx ON todo_history (completed_on);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  endpoint   TEXT NOT NULL UNIQUE,
+  p256dh     TEXT NOT NULL,
+  auth       TEXT NOT NULL,
+  email      TEXT NOT NULL COLLATE NOCASE,
+  user_agent TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS push_subscriptions_email_idx
+  ON push_subscriptions (email);

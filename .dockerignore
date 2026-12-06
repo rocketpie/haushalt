@@ -1,0 +1,12 @@
+node_modules
+data
+.git
+.gitignore
+.env
+.env.*
+*.env
+config.json
+.haushalt
+*.log
+test
+.devcontainer
