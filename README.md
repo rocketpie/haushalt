@@ -282,7 +282,8 @@ src/
   reminders.js    due-To-do scheduler
   views.js        server-rendered pages
 public/
-  app.js, login.js, admin.js
+  app.js, login.js, admin.js, notifications.js
+  push-client.js  shared push/browser detection for both JS entry points
   styles.css
   sw.js, manifest.webmanifest, icons/
 docker-entrypoint.sh   prepare /data and drop to the app user

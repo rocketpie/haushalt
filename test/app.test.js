@@ -466,6 +466,61 @@ test('push subscriptions are stored and test notifications use them', async () =
   assert.equal(store.listPushSubscriptions().length, 0);
 });
 
+test('notification troubleshooting page requires auth and ships its UI hooks', async () => {
+  const { client, loginAs } = await makeSetup();
+
+  const anonymous = client();
+  const blocked = await anonymous.request('/benachrichtigungen');
+  assert.equal(blocked.response.status, 302);
+  assert.equal(blocked.response.headers.get('location'), '/login');
+
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const page = await api.request('/benachrichtigungen');
+  assert.equal(page.response.status, 200);
+  assert.match(page.data, /Erinnerungen einrichten/);
+  assert.match(page.data, /id="status-card"/);
+  assert.match(page.data, /id="btn-enable"/);
+  assert.match(page.data, /id="btn-test"/);
+  assert.match(page.data, /\/push-client\.js/);
+  assert.match(page.data, /\/notifications\.js/);
+});
+
+test('push status reports server-side subscriptions without exposing endpoints', async () => {
+  const { client, loginAs } = await makeSetup();
+
+  const anonymous = client();
+  const unauthorized = await anonymous.request('/api/push/status');
+  assert.equal(unauthorized.response.status, 401);
+
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const empty = await api.request('/api/push/status');
+  assert.equal(empty.response.status, 200);
+  assert.equal(empty.data.subscriptionCount, 0);
+  assert.deepEqual(empty.data.devices, []);
+  assert.equal(empty.data.reminderHour, 8);
+  assert.equal(empty.data.timezone, 'Europe/Berlin');
+
+  await api.request('/api/push/subscribe', {
+    method: 'POST',
+    body: {
+      subscription: {
+        endpoint: 'https://push.example.org/subscription/secret-token',
+        keys: { p256dh: 'key', auth: 'secret' },
+      },
+    },
+  });
+
+  const filled = await api.request('/api/push/status');
+  assert.equal(filled.data.subscriptionCount, 1);
+  assert.equal(filled.data.devices.length, 1);
+  assert.equal(filled.data.devices[0].endpointHost, 'push.example.org');
+  assert.equal(JSON.stringify(filled.data).includes('secret-token'), false);
+});
+
 test('health reports mail configuration and SMTP_PASS_B64 decodes', async () => {
   const { client } = await makeSetup();
   const health = await client().request('/healthz');

@@ -22,6 +22,7 @@ const {
   renderForbidden,
   renderLogin,
   renderMessagePage,
+  renderNotifications,
 } = require('./views');
 
 const DAY_MS = 86_400_000;
@@ -68,6 +69,14 @@ function publicBaseUrl(req, config) {
   if (config.baseUrl) return config.baseUrl;
   const host = req.get('host');
   return host ? `${req.protocol}://${host}` : `http://localhost:${config.port}`;
+}
+
+function safeHost(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
 }
 
 function securityHeaders(config) {
@@ -274,6 +283,11 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
     if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
     if (!req.auth.isAdmin) return res.status(403).send(renderForbidden());
     res.send(renderAdmin({ auth: req.auth }));
+  });
+
+  app.get('/benachrichtigungen', (req, res) => {
+    if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
+    res.send(renderNotifications({ auth: req.auth }));
   });
 
   app.get('/auth/confirm', (req, res) => {
@@ -596,6 +610,22 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
 
   app.get('/api/push/config', requireApiAuth, (req, res) => {
     res.json({ enabled: true, publicKey: pushService.publicKey });
+  });
+
+  app.get('/api/push/status', requireApiAuth, (req, res) => {
+    const subscriptions = store.listPushSubscriptionsForEmail(req.auth.email);
+    res.json({
+      subscriptionCount: subscriptions.length,
+      // Only the push service host is exposed, never the capability URL.
+      devices: subscriptions.map((subscription) => ({
+        endpointHost: safeHost(subscription.endpoint),
+        userAgent: subscription.user_agent,
+        createdAt: subscription.created_at,
+      })),
+      reminderHour: config.reminderHour,
+      timezone: config.timezone,
+      now: nowIso(),
+    });
   });
 
   app.post('/api/push/subscribe', requireApiAuth, (req, res) => {

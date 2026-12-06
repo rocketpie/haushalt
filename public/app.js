@@ -439,17 +439,17 @@
   const pushEnable = $('#push-enable');
   const pushTest = $('#push-test');
   const pushModal = $('#push-modal');
-  const isIOS =
-    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  const isStandalone =
-    window.matchMedia?.('(display-mode: standalone)').matches || navigator.standalone === true;
+  const pushEnv = window.HaushaltPush
+    ? window.HaushaltPush.detect()
+    : { ios: false, standalone: true, supported: false };
+  const isIOS = pushEnv.ios;
+  const isStandalone = pushEnv.standalone;
 
   let swRegistration = null;
   let pushInitialised = false;
 
   function pushSupported() {
-    return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+    return pushEnv.supported;
   }
 
   function setPushUi(message, tone = 'normal', { enable = false, test = false } = {}) {
@@ -464,20 +464,9 @@
     if (pushTest) pushTest.hidden = !test;
   }
 
-  function urlBase64ToUint8Array(base64String) {
-    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
-    const base64 = (base64String + padding).replaceAll('-', '+').replaceAll('_', '/');
-    const rawData = window.atob(base64);
-    const output = new Uint8Array(rawData.length);
-    for (let index = 0; index < rawData.length; index += 1) {
-      output[index] = rawData.charCodeAt(index);
-    }
-    return output;
-  }
-
   async function getRegistration() {
     if (!swRegistration) {
-      swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      swRegistration = await window.HaushaltPush.register();
     }
     return swRegistration;
   }
@@ -490,22 +479,48 @@
   }
 
   async function refreshPushUi() {
-    if (!pushSupported()) {
-      setPushUi('Dieser Browser unterstützt keine Push-Benachrichtigungen.', 'normal');
-      return;
-    }
+    const env = window.HaushaltPush.detect();
+    const state = window.HaushaltPush.guideState(env);
 
-    if (isIOS && !isStandalone) {
+    if (state === 'ios-wrong-browser') {
       setPushUi(
-        'Auf iPhone und iPad: Füge Haushalt zuerst über „Teilen → Zum Home-Bildschirm“ hinzu. Danach kannst du Benachrichtigungen aktivieren.',
+        'Auf dem iPhone geht Push nur in Safari (als Web-App). Firefox, Opera, Chrome und Edge können es dort nicht. Details unter „Hilfe“.',
         'warn',
       );
       return;
     }
 
-    if (Notification.permission === 'denied') {
+    if (state === 'ios-add-to-home') {
       setPushUi(
-        'Benachrichtigungen sind im Browser blockiert. Erlaube sie in den Website-Einstellungen.',
+        'Füge Haushalt über „Teilen → Zum Home-Bildschirm“ hinzu und öffne es über das neue Icon. Danach kannst du Benachrichtigungen aktivieren.',
+        'warn',
+      );
+      return;
+    }
+
+    if (state === 'ios-too-old') {
+      setPushUi('Benachrichtigungen brauchen iOS 16.4 oder neuer.', 'warn');
+      return;
+    }
+
+    if (state === 'insecure') {
+      setPushUi('Benachrichtigungen brauchen eine HTTPS-Verbindung.', 'warn');
+      return;
+    }
+
+    if (state === 'unsupported') {
+      setPushUi(
+        'Dieser Browser kann keine Push-Benachrichtigungen empfangen. Details unter „Hilfe“.',
+        'normal',
+      );
+      return;
+    }
+
+    if (state === 'blocked') {
+      setPushUi(
+        env.ios
+          ? 'Benachrichtigungen sind in den iOS-Einstellungen blockiert. Details unter „Hilfe“.'
+          : 'Benachrichtigungen sind im Browser blockiert. Erlaube sie in den Website-Einstellungen.',
         'warn',
       );
       return;
@@ -514,12 +529,10 @@
     const registration = await getRegistration();
     const subscription = await registration.pushManager.getSubscription();
 
-    if (Notification.permission === 'granted' && subscription) {
-      setPushUi(
-        'Aktiv. Du bekommst eine Erinnerung, wenn ein To-do fällig ist.',
-        'active',
-        { test: true },
-      );
+    if (subscription) {
+      setPushUi('Aktiv. Du bekommst eine Erinnerung, wenn ein To-do fällig ist.', 'active', {
+        test: true,
+      });
       try {
         await saveSubscription(subscription);
       } catch {
@@ -528,7 +541,7 @@
       return;
     }
 
-    if (Notification.permission === 'granted') {
+    if (env.permission === 'granted') {
       setPushUi('Erlaubt, aber noch nicht abonniert. Schließe die Aktivierung ab.', 'warn', {
         enable: true,
       });
@@ -570,7 +583,7 @@
       if (!subscription) {
         subscription = await registration.pushManager.subscribe({
           userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(config.publicKey),
+          applicationServerKey: window.HaushaltPush.urlBase64ToUint8Array(config.publicKey),
         });
       }
       await saveSubscription(subscription);

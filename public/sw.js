@@ -1,9 +1,11 @@
 'use strict';
 
-const CACHE_NAME = 'haushalt-static-v1';
+const CACHE_NAME = 'haushalt-static-v2';
 const STATIC_ASSETS = [
   '/styles.css',
+  '/push-client.js',
   '/app.js',
+  '/notifications.js',
   '/login.js',
   '/admin.js',
   '/manifest.webmanifest',

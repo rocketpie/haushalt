@@ -43,6 +43,7 @@ function appHeader(auth, active) {
         <nav class="main-nav" aria-label="Hauptnavigation">
           ${navLink('/#einkauf', 'Einkauf', 'shopping')}
           ${navLink('/#todos', 'To-dos', 'todos')}
+          ${navLink('/benachrichtigungen', 'Mitteilungen', 'notifications')}
           ${auth.isAdmin ? navLink('/admin/users', 'Benutzer', 'users') : ''}
         </nav>
         <div class="account">
@@ -238,6 +239,7 @@ function pushCard() {
       <div class="push-actions">
         <button type="button" class="btn btn-secondary btn-small" id="push-enable" hidden>Benachrichtigungen aktivieren</button>
         <button type="button" class="btn btn-ghost btn-small" id="push-test" hidden>Test senden</button>
+        <a class="btn btn-ghost btn-small" href="/benachrichtigungen">Hilfe</a>
       </div>
     </section>`;
 }
@@ -294,7 +296,80 @@ function renderApp({ auth, timezone }) {
     auth,
     active: 'shopping',
     content,
-    scripts: ['/app.js'],
+    scripts: ['/push-client.js', '/app.js'],
+  });
+}
+
+function renderNotifications({ auth }) {
+  const content = `
+    <main class="container narrow app-main notifications-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">Benachrichtigungen</p>
+          <h1>Erinnerungen einrichten</h1>
+          <p class="muted">Prüfe den Status, behebe Blockaden und schicke eine Testnachricht.</p>
+        </div>
+      </section>
+
+      <section class="status-card status-card--normal" id="status-card" aria-live="polite">
+        <span class="status-icon" id="status-icon">${icons.bell}</span>
+        <div class="status-body">
+          <p class="status-kicker" id="status-kicker">Status</p>
+          <h2 id="status-title">Benachrichtigungen werden geprüft …</h2>
+          <p class="status-text" id="status-text">Einen Moment bitte.</p>
+        </div>
+      </section>
+
+      <div class="status-actions" id="status-actions">
+        <button type="button" class="btn btn-primary" id="btn-enable" hidden>Benachrichtigungen aktivieren</button>
+        <button type="button" class="btn btn-secondary" id="btn-copy" hidden>Link kopieren</button>
+        <button type="button" class="btn btn-ghost" id="btn-refresh">Erneut prüfen</button>
+      </div>
+      <p class="action-hint" id="action-hint" role="status" aria-live="polite" hidden></p>
+
+      <section class="card test-card" id="test-card" hidden>
+        <div class="test-copy">
+          <h2>Test senden</h2>
+          <p>Wir schicken eine Nachricht an alle Geräte, die für dein Konto registriert sind.</p>
+          <p class="test-status" id="test-status" role="status" aria-live="polite"></p>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-test">Test senden</button>
+      </section>
+
+      <section class="card guide-card" id="guide-card">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--green">${icons.list}</span>
+          <div class="card-title">
+            <h2>Der nächste Schritt</h2>
+            <p id="guide-subtitle">Passt sich an dein Gerät an.</p>
+          </div>
+        </div>
+        <div id="guide"></div>
+      </section>
+
+      <section class="card details-card">
+        <details class="diag">
+          <summary>Technische Details</summary>
+          <dl class="diag-list" id="diag-list"></dl>
+          <div class="diag-actions">
+            <button type="button" class="btn btn-ghost btn-small" id="btn-reset" hidden>Abo auf diesem Gerät zurücksetzen</button>
+          </div>
+        </details>
+      </section>
+
+      <section class="card checklist-card">
+        <h2>Wenn nichts ankommt</h2>
+        <ul class="check-list" id="checklist"></ul>
+      </section>
+    </main>`;
+
+  return layout({
+    title: 'Benachrichtigungen · Haushalt',
+    bodyClass: 'app-page notifications-page',
+    auth,
+    active: 'notifications',
+    content,
+    scripts: ['/push-client.js', '/notifications.js'],
   });
 }
 
@@ -396,6 +471,7 @@ module.exports = {
   icons,
   renderLogin,
   renderApp,
+  renderNotifications,
   renderAdmin,
   renderForbidden,
   renderConfirmError,

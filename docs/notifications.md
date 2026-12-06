@@ -55,7 +55,30 @@ sequenceDiagram
 - On every login the app re-synchronises an existing subscription with the
   server. When a push service reports `404`/`410`, the expired subscription is
   deleted.
-- "Test senden" in the reminder bar sends a notification to the current user.
+- "Test senden" in the reminder bar or on `/benachrichtigungen` sends a
+  notification to the current user.
+
+The `/benachrichtigungen` page is the interactive counterpart to this document:
+it detects the device state, shows only the next relevant step and hides the
+test button until this device actually has an active subscription.
+
+## Troubleshooting page
+
+`/benachrichtigungen` (linked from the reminder card and the main navigation)
+turns the detections below into a single next step and is the place to send a
+test notification:
+
+- It distinguishes "normal browser tab", "installed web app", "blocked",
+  "permission granted but no subscription", "wrong browser on iOS" and
+  "push unsupported".
+- The "Test senden" button is only shown when this device has an active
+  subscription, so it cannot promise something the device cannot do.
+- A reset button removes the device subscription locally and on the server.
+- Technical details list the push service host and the number of subscriptions
+  stored for the account. The full endpoint (a capability URL) is never sent to
+  the browser page; `/api/push/status` only returns its host.
+- The page re-checks the state when it becomes visible again, so returning from
+  the iOS Settings app or from "Add to Home Screen" updates the UI.
 
 ## Reminder semantics
 
