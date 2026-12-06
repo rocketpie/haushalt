@@ -53,6 +53,29 @@ function localHour(timeZone, date = new Date()) {
   );
 }
 
+function localMinuteOfDay(timeZone, date = new Date()) {
+  const [hour, minute] = new Intl.DateTimeFormat('en-GB', {
+    timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  })
+    .format(date)
+    .split(':')
+    .map(Number);
+  return hour * 60 + minute;
+}
+
+function formatTimeString(hour, minute = 0) {
+  return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+function parseTimeString(value) {
+  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(value || ''));
+  if (!match) return null;
+  return { hour: Number(match[1]), minute: Number(match[2]) };
+}
+
 function isValidDateString(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
   const [year, month, day] = value.split('-').map(Number);
@@ -102,6 +125,9 @@ module.exports = {
   isValidEmail,
   localDate,
   localHour,
+  localMinuteOfDay,
+  formatTimeString,
+  parseTimeString,
   isValidDateString,
   formatGermanDate,
   formatGermanDateTime,

@@ -10,7 +10,7 @@ const {
   localDate,
 } = require('./util');
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
 
 class Store {
@@ -37,6 +37,8 @@ class Store {
     // The schema is idempotent so it can also repair a partially initialised
     // database before a future migration is added.
     this.db.exec(schemaSql);
+    this.#ensureColumn('login_tokens', 'user_agent', 'TEXT');
+    this.#ensureColumn('login_tokens', 'ip', 'TEXT');
 
     if (isNew) {
       const { count } = this.db.prepare('SELECT COUNT(*) AS count FROM users').get();
@@ -71,6 +73,13 @@ class Store {
         // Ignore rollback failures; the original error is more useful.
       }
       throw error;
+    }
+  }
+
+  #ensureColumn(table, column, definition) {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    if (!columns.some((entry) => entry.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
     }
   }
 
@@ -135,6 +144,8 @@ class Store {
       if (!user) return null;
 
       this.db.prepare('DELETE FROM push_subscriptions WHERE email = ? COLLATE NOCASE').run(user.email);
+      this.db.prepare('DELETE FROM user_settings WHERE email = ? COLLATE NOCASE').run(user.email);
+      this.db.prepare('DELETE FROM todo_reminders WHERE email = ? COLLATE NOCASE').run(user.email);
       const tokens = this.db
         .prepare('SELECT id FROM login_tokens WHERE email = ? COLLATE NOCASE')
         .all(user.email);
@@ -145,16 +156,49 @@ class Store {
     });
   }
 
+  getUserSettings(email) {
+    const row = this.db
+      .prepare(
+        `SELECT email, reminder_hour, reminder_minute, updated_at
+         FROM user_settings WHERE email = ? COLLATE NOCASE`,
+      )
+      .get(normalizeEmail(email));
+    return row || null;
+  }
+
+  setUserReminderTime(email, hour, minute) {
+    const normalized = normalizeEmail(email);
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO user_settings (email, reminder_hour, reminder_minute, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (email) DO UPDATE SET
+           reminder_hour = excluded.reminder_hour,
+           reminder_minute = excluded.reminder_minute,
+           updated_at = excluded.updated_at`,
+      )
+      .run(normalized, hour, minute, now);
+    return this.getUserSettings(normalized);
+  }
+
+  deleteUserSettings(email) {
+    this.db
+      .prepare('DELETE FROM user_settings WHERE email = ? COLLATE NOCASE')
+      .run(normalizeEmail(email));
+  }
+
   // ------------------------------------------------------------ login tokens
 
-  createLoginToken({ tokenHash, email, expiresAt }) {
+  createLoginToken({ tokenHash, email, expiresAt, userAgent = null, ip = null }) {
     const now = nowIso();
     const result = this.db
       .prepare(
-        `INSERT INTO login_tokens (token_hash, email, status, created_at, expires_at)
-         VALUES (?, ?, 'pending', ?, ?)`,
+        `INSERT INTO login_tokens
+           (token_hash, email, status, created_at, expires_at, user_agent, ip)
+         VALUES (?, ?, 'pending', ?, ?, ?, ?)`,
       )
-      .run(tokenHash, normalizeEmail(email), now, expiresAt);
+      .run(tokenHash, normalizeEmail(email), now, expiresAt, userAgent || null, ip || null);
     return Number(result.lastInsertRowid);
   }
 
@@ -163,7 +207,7 @@ class Store {
     const row = this.db
       .prepare(
         `SELECT t.id, t.email, t.status, t.created_at, t.expires_at, t.authorized_at,
-                u.id AS user_id, u.is_admin
+                t.last_seen_at, u.id AS user_id, u.is_admin
          FROM login_tokens t
          LEFT JOIN users u ON u.email = t.email COLLATE NOCASE
          WHERE t.token_hash = ?
@@ -181,6 +225,7 @@ class Store {
       createdAt: row.created_at,
       expiresAt: row.expires_at,
       authorizedAt: row.authorized_at,
+      lastSeenAt: row.last_seen_at,
       isAdmin: Boolean(row.is_admin),
     };
   }
@@ -191,6 +236,47 @@ class Store {
 
   deleteLoginToken(id) {
     this.db.prepare('DELETE FROM login_tokens WHERE id = ?').run(id);
+  }
+
+  listSessionsForEmail(email, now = nowIso()) {
+    return this.db
+      .prepare(
+        `SELECT id, email, created_at, authorized_at, expires_at, last_seen_at,
+                user_agent
+         FROM login_tokens
+         WHERE email = ? COLLATE NOCASE
+           AND status = 'authorized'
+           AND expires_at > ?
+         ORDER BY COALESCE(last_seen_at, authorized_at, created_at) DESC`,
+      )
+      .all(normalizeEmail(email), now);
+  }
+
+  listAllSessions(now = nowIso()) {
+    return this.db
+      .prepare(
+        `SELECT t.id, t.email, t.created_at, t.authorized_at, t.expires_at,
+                t.last_seen_at, t.user_agent
+         FROM login_tokens t
+         JOIN users u ON u.email = t.email COLLATE NOCASE
+         WHERE t.status = 'authorized'
+           AND t.expires_at > ?
+         ORDER BY COALESCE(t.last_seen_at, t.authorized_at, t.created_at) DESC`,
+      )
+      .all(now);
+  }
+
+  listPendingRequests(now = nowIso()) {
+    return this.db
+      .prepare(
+        `SELECT t.id, t.email, t.created_at, t.expires_at, t.user_agent
+         FROM login_tokens t
+         JOIN users u ON u.email = t.email COLLATE NOCASE
+         WHERE t.status = 'pending'
+           AND t.expires_at > ?
+         ORDER BY t.created_at DESC`,
+      )
+      .all(now);
   }
 
   authorizeLoginToken(id, expiresAt) {
@@ -424,6 +510,7 @@ class Store {
         values.push(dueDate || null);
         if ((todo.due_date || null) !== (dueDate || null)) {
           fields.push('reminded_at = NULL');
+          this.db.prepare('DELETE FROM todo_reminders WHERE todo_id = ?').run(id);
         }
       }
       if (completed === true && todo.completed_at === null) {
@@ -465,18 +552,41 @@ class Store {
          WHERE completed_at IS NULL
            AND due_date IS NOT NULL
            AND due_date <= ?
-           AND reminded_at IS NULL
          ORDER BY due_date ASC, id ASC`,
       )
       .all(today);
   }
 
-  claimTodoReminder(id) {
+  listReminderTargets(todoId) {
+    return this.db
+      .prepare(
+        `SELECT u.email, s.reminder_hour, s.reminder_minute
+         FROM users u
+         LEFT JOIN user_settings s ON s.email = u.email COLLATE NOCASE
+         WHERE NOT EXISTS (
+           SELECT 1 FROM todo_reminders r
+           WHERE r.todo_id = ? AND r.email = u.email COLLATE NOCASE
+         )
+         ORDER BY u.email ASC`,
+      )
+      .all(todoId);
+  }
+
+  claimTodoReminderForUser(todoId, email) {
     return (
       this.db
-        .prepare('UPDATE todos SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL')
-        .run(nowIso(), id).changes > 0
+        .prepare(
+          `INSERT OR IGNORE INTO todo_reminders (todo_id, email, sent_at)
+           VALUES (?, ?, ?)`,
+        )
+        .run(todoId, normalizeEmail(email), nowIso()).changes > 0
     );
+  }
+
+  markTodoReminded(id) {
+    this.db
+      .prepare('UPDATE todos SET reminded_at = ? WHERE id = ? AND reminded_at IS NULL')
+      .run(nowIso(), id);
   }
 
   todoHistory(limit = 20) {

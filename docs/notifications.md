@@ -82,20 +82,23 @@ test notification:
 
 ## Reminder semantics
 
-The server checks once per minute. A To-do produces a reminder when:
+The server checks once per minute. A To-do produces a reminder for each
+household member when:
 
 - it is not completed,
 - it has a due date,
-- the due date is today and the local time is at or after `REMINDER_HOUR`
-  (default `08:00`), **or** the due date is already in the past (for example
-  after a server restart),
-- it has not been reminded about before (`todos.reminded_at` is `NULL`).
+- the due date is today and the local time is at or after that member's reminder
+  time (configured under `/einstellungen`, default `REMINDER_HOUR`, `08:00`),
+  **or** the due date is already in the past (for example after a server
+  restart),
+- that member has not been reminded about it before (`todo_reminders`).
 
-Before sending, the server atomically claims the reminder with
-`UPDATE … WHERE reminded_at IS NULL`. This prevents duplicate notifications if
-the scheduler overlaps or the process restarts. Notifications go to **all push
-subscriptions in the household**, because the To-do list is shared. The payload
-contains a title, body, URL and a stable tag (`todo-<id>`).
+Before sending, the server atomically claims the reminder per user
+(`INSERT OR IGNORE`). This prevents duplicate notifications if the scheduler
+overlaps or the process restarts, while still allowing other household members
+to receive the reminder later at their own time. Notifications go to the push
+subscriptions belonging to that member. The payload contains a title, body, URL
+and a stable tag (`todo-<id>`).
 
 The household time zone is configured with `HOUSEHOLD_TIMEZONE`
 (default `Europe/Berlin`). Due dates are stored as plain `YYYY-MM-DD` values, so
@@ -124,7 +127,7 @@ they do not shift with time zone conversions.
 | Dialog never appears on iPhone | Add the site to the Home Screen, open it from there, iOS 16.4+. |
 | "Noch nicht aktiviert" after allowing | Check the browser console for a service worker or VAPID error. Reload and press "Benachrichtigungen aktivieren" again. |
 | Test notification not shown | Check OS/browser notification settings, Focus/Do Not Disturb, and whether the browser is allowed in the background. |
-| Reminder did not fire | Is the To-do due today, after `REMINDER_HOUR`, not completed, and not previously reminded? Check server logs for `[reminder]`. |
+| Reminder did not fire | Is the To-do due today, after your reminder time in `/einstellungen`, not completed, and not previously reminded? Check server logs for `[reminder]`. |
 | Push broke after moving the database | The VAPID keys are stored in SQLite; keep the same database or re-subscribe devices. |
 | E-mail link missing | Configure SMTP. In development the link is printed to the console and shown in the UI. |
 
@@ -135,4 +138,4 @@ they do not shift with time zone conversions.
 | `VAPID_SUBJECT` | `mailto:haushalt-admin@co3d.eu` | Contact URI sent to push services. |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | generated | Optional externally supplied key pair. |
 | `HOUSEHOLD_TIMEZONE` | `Europe/Berlin` | Time zone for due dates and reminder hour. |
-| `REMINDER_HOUR` | `8` | Local hour at which a To-do due today is announced. |
+| `REMINDER_HOUR` | `8` | Default local hour; each user can override it in `/einstellungen`. |

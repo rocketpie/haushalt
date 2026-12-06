@@ -9,6 +9,9 @@
     todos: null,
   };
 
+  const hasShopping = Boolean($('#shopping-form'));
+  const hasTodos = Boolean($('#todo-form'));
+
   const toastEl = $('#toast');
   let toastTimer = null;
 
@@ -93,7 +96,7 @@
 
   function renderShopping() {
     const data = state.shopping;
-    if (!data) return;
+    if (!data || !$('#shopping-active')) return;
 
     const activeEl = $('#shopping-active');
     const doneEl = $('#shopping-done');
@@ -217,7 +220,7 @@
 
   function renderTodos() {
     const data = state.todos;
-    if (!data) return;
+    if (!data || !$('#todo-active')) return;
 
     const activeEl = $('#todo-active');
     const doneEl = $('#todo-done');
@@ -353,7 +356,10 @@
   }
 
   async function loadAll() {
-    await Promise.all([loadShopping(), loadTodos()]);
+    const jobs = [];
+    if (hasShopping) jobs.push(loadShopping());
+    if (hasTodos) jobs.push(loadTodos());
+    await Promise.all(jobs);
   }
 
   // ------------------------------------------------------------------ forms

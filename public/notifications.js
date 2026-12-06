@@ -332,7 +332,8 @@
     ];
 
     if (server) {
-      rows.push(['Erinnerungen', `ab ${server.reminderHour}:00 Uhr (${server.timezone})`]);
+      const reminderTime = server.reminderTime || `${server.reminderHour}:00`;
+      rows.push(['Erinnerungen', `ab ${reminderTime} Uhr (${server.timezone})`]);
     }
 
     els.diagList.replaceChildren(

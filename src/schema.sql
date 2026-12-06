@@ -12,6 +12,13 @@ CREATE TABLE IF NOT EXISTS users (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS user_settings (
+  email           TEXT PRIMARY KEY COLLATE NOCASE,
+  reminder_hour   INTEGER NOT NULL CHECK (reminder_hour BETWEEN 0 AND 23),
+  reminder_minute INTEGER NOT NULL DEFAULT 0 CHECK (reminder_minute BETWEEN 0 AND 59),
+  updated_at      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS login_tokens (
   id            INTEGER PRIMARY KEY AUTOINCREMENT,
   token_hash    TEXT NOT NULL UNIQUE,
@@ -21,7 +28,9 @@ CREATE TABLE IF NOT EXISTS login_tokens (
   created_at    TEXT NOT NULL,
   expires_at    TEXT NOT NULL,
   authorized_at TEXT,
-  last_seen_at  TEXT
+  last_seen_at  TEXT,
+  user_agent    TEXT,
+  ip            TEXT
 );
 CREATE INDEX IF NOT EXISTS login_tokens_email_idx ON login_tokens (email);
 CREATE INDEX IF NOT EXISTS login_tokens_expiry_idx ON login_tokens (expires_at);
@@ -72,6 +81,14 @@ CREATE TABLE IF NOT EXISTS todos (
 );
 CREATE INDEX IF NOT EXISTS todos_open_idx ON todos (completed_at, due_date);
 CREATE INDEX IF NOT EXISTS todos_reminder_idx ON todos (due_date, reminded_at);
+
+CREATE TABLE IF NOT EXISTS todo_reminders (
+  todo_id INTEGER NOT NULL REFERENCES todos (id) ON DELETE CASCADE,
+  email   TEXT NOT NULL COLLATE NOCASE,
+  sent_at TEXT NOT NULL,
+  PRIMARY KEY (todo_id, email)
+);
+CREATE INDEX IF NOT EXISTS todo_reminders_email_idx ON todo_reminders (email);
 
 CREATE TABLE IF NOT EXISTS todo_history (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,

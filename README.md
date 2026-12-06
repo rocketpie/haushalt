@@ -4,8 +4,11 @@ A small, self-hosted household secretary for **haushalt.co3d.eu**:
 
 - shared **Einkaufsliste** with checkboxes, purchase history and autocomplete,
 - shared **To-dos** with an optional due date and push reminders on that date,
+- separate mobile-friendly pages for shopping and To-dos,
+- **/einstellungen** with a personal reminder time and session management,
 - passwordless e-mail login with a whitelist,
-- **/admin/users** for managing the whitelist,
+- **/admin/users** for managing the whitelist and **/admin/sessions** for active
+  sessions and pending login requests,
 - SQLite for all data (users, login tokens, history, push subscriptions, VAPID
   keys),
 - installable PWA with Web Push notifications.
@@ -226,9 +229,9 @@ contains a commented list.
 | `DATA_DIR` | `./data` | Directory for the SQLite file. |
 | `DB_PATH` | `$DATA_DIR/haushalt.sqlite` | Explicit database path. |
 | `HOUSEHOLD_TIMEZONE` | `Europe/Berlin` | Time zone for dates/reminders. |
-| `REMINDER_HOUR` | `8` | Local hour for reminders on the due date. |
+| `REMINDER_HOUR` | `8` | Default local hour for reminders; each user can override it in the settings page. |
 | `LOGIN_TTL_MINUTES` | `15` | Magic-link lifetime. |
-| `SESSION_DAYS` | `30` | Session lifetime. |
+| `SESSION_DAYS` | `365` | Session lifetime (up to one year). |
 | `ADMIN_EMAIL` | `haushalt-admin@co3d.eu` | Seeded once, only for a new database. |
 | `SMTP_HOST` / `SMTP_PORT` / `SMTP_SECURE` | – | SMTP transport. |
 | `SMTP_USER` / `SMTP_PASS` | – | SMTP credentials. |
@@ -249,13 +252,16 @@ contains a commented list.
   row to `shopping_history` with the local purchase date. Suggestions are
   distinct historical item names ordered by most recent purchase. "Aufräumen"
   removes checked items but keeps history for future analytics.
-- **To-dos:** optional due date, completion history and reminder. At
-  `REMINDER_HOUR` on the due date (or later, if the server was offline), the
-  scheduler sends a Web Push to all household subscriptions. Each To-do is
-  reminded at most once.
-- **Admin:** `/admin/users` edits the whitelist and admin flags. The last admin
-  cannot be removed or demoted. Removing a user revokes their sessions and push
-  subscriptions.
+- **To-dos:** optional due date, completion history and reminder. Each user can
+  choose a personal reminder time under `/einstellungen`. The scheduler sends a
+  Web Push to that user's subscriptions at their time (or later, if the server
+  was offline). Each user is reminded about a To-do at most once.
+- **Sessions:** magic-link sessions last one year by default. Users can see and
+  revoke their own sessions under `/einstellungen`.
+- **Admin:** `/admin/users` edits the whitelist and admin flags; the last admin
+  cannot be removed or demoted. `/admin/sessions` lists all active sessions and
+  pending login requests and allows approving or deleting them. Removing a user
+  revokes their sessions and push subscriptions.
 
 ## Tests
 
@@ -266,7 +272,8 @@ npm test
 The tests use Node's built-in test runner and a temporary SQLite database. They
 cover the seeded admin, magic-link authorization (same and different browser),
 generic responses for unknown addresses, admin permissions, list/history
-behaviour, reminder scheduling and push subscription storage.
+behaviour, per-user reminder scheduling, session management, pending-request
+approval, settings and push subscription storage.
 
 ## Project layout
 
@@ -282,7 +289,7 @@ src/
   reminders.js    due-To-do scheduler
   views.js        server-rendered pages
 public/
-  app.js, login.js, admin.js, notifications.js
+  app.js, login.js, admin.js, admin-sessions.js, settings.js, notifications.js
   push-client.js  shared push/browser detection for both JS entry points
   styles.css
   sw.js, manifest.webmanifest, icons/

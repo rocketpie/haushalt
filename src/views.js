@@ -23,6 +23,9 @@ const icons = {
   plus: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
   trash: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   lock: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="4.5" y="10" width="15" height="10.5" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  clock: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3.2 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  device: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="13" height="10" rx="1.8" stroke="currentColor" stroke-width="1.8"/><path d="M7 19h6M10 15v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="17" y="9" width="4" height="9" rx="1.2" stroke="currentColor" stroke-width="1.6"/></svg>`,
+  settings: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="12" cy="12" r="3.1" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5v2.2M12 18.3v2.2M4.6 7.8l1.9 1.1M17.5 15.1l1.9 1.1M4.6 16.2l1.9-1.1M17.5 8.9l1.9-1.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
 };
 
 function brand() {
@@ -41,10 +44,12 @@ function appHeader(auth, active) {
       <div class="header-inner">
         ${brand()}
         <nav class="main-nav" aria-label="Hauptnavigation">
-          ${navLink('/#einkauf', 'Einkauf', 'shopping')}
-          ${navLink('/#todos', 'To-dos', 'todos')}
+          ${navLink('/einkauf', 'Einkauf', 'shopping')}
+          ${navLink('/todos', 'To-dos', 'todos')}
           ${navLink('/benachrichtigungen', 'Mitteilungen', 'notifications')}
+          ${navLink('/einstellungen', 'Einstellungen', 'settings')}
           ${auth.isAdmin ? navLink('/admin/users', 'Benutzer', 'users') : ''}
+          ${auth.isAdmin ? navLink('/admin/sessions', 'Sitzungen', 'sessions') : ''}
         </nav>
         <div class="account">
           <span class="account-email" title="${escapeHtml(auth.email)}">${escapeHtml(auth.email)}</span>
@@ -244,7 +249,8 @@ function pushCard() {
     </section>`;
 }
 
-function renderApp({ auth, timezone }) {
+function renderApp({ auth, timezone, view = 'shopping' }) {
+  const shopping = view !== 'todos';
   const hour = localHour(timezone);
   const greeting = hour < 11 ? 'Guten Morgen' : hour < 18 ? 'Guten Tag' : 'Guten Abend';
   const dateText = new Intl.DateTimeFormat('de-DE', {
@@ -259,16 +265,17 @@ function renderApp({ auth, timezone }) {
       <section class="page-intro">
         <div>
           <p class="eyebrow">${escapeHtml(dateText)}</p>
-          <h1>${greeting}.</h1>
-          <p class="muted">Hier ist der Stand für euren Haushalt.</p>
+          <h1>${shopping ? 'Einkaufsliste' : 'To-dos'}</h1>
+          <p class="muted">${greeting}. ${
+            shopping ? 'Was fehlt im Haushalt?' : 'Was steht als Nächstes an?'
+          }</p>
         </div>
       </section>
 
       ${pushCard()}
 
-      <div class="dashboard-grid">
-        ${shoppingCard()}
-        ${todoCard()}
+      <div class="list-page">
+        ${shopping ? shoppingCard() : todoCard()}
       </div>
 
       <footer class="app-footer">
@@ -291,12 +298,132 @@ function renderApp({ auth, timezone }) {
     </div>`;
 
   return layout({
-    title: 'Haushalt',
+    title: shopping ? 'Einkauf · Haushalt' : 'To-dos · Haushalt',
     bodyClass: 'app-page',
     auth,
-    active: 'shopping',
+    active: shopping ? 'shopping' : 'todos',
     content,
     scripts: ['/push-client.js', '/app.js'],
+  });
+}
+
+function renderSettings({ auth }) {
+  const content = `
+    <main class="container narrow app-main settings-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">Dein Konto</p>
+          <h1>Einstellungen</h1>
+          <p class="muted">Erinnerungszeit und angemeldete Geräte für ${escapeHtml(auth.email)}.</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--amber">${icons.clock}</span>
+          <div class="card-title">
+            <h2>Erinnerungen</h2>
+            <p>Wann To-dos an deinen Geräten gemeldet werden.</p>
+          </div>
+        </div>
+
+        <form id="reminder-form" class="settings-form">
+          <label class="field field--time" for="reminder-time">
+            <span>Meine Erinnerungszeit</span>
+            <input type="time" id="reminder-time" name="reminder_time" step="60" required>
+          </label>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary" id="reminder-save">Speichern</button>
+            <button type="button" class="btn btn-ghost" id="reminder-reset">Standard verwenden</button>
+          </div>
+        </form>
+        <p class="form-hint" id="reminder-hint">Erinnerungen gelten nur für dein Konto. Fällige To-dos werden zu deiner gewählten Uhrzeit verschickt.</p>
+      </section>
+
+      <section class="card">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--green">${icons.device}</span>
+          <div class="card-title">
+            <h2>Meine Sitzungen</h2>
+            <p>Geräte, die aktuell bei Haushalt angemeldet sind.</p>
+          </div>
+        </div>
+
+        <div id="session-list" class="session-list" aria-live="polite">
+          <p class="session-empty">Sitzungen werden geladen …</p>
+        </div>
+      </section>
+
+      <div class="admin-note">
+        <span>${icons.bell}</span>
+        <p>Benachrichtigungen richtest du pro Gerät unter
+        <a href="/benachrichtigungen">Mitteilungen</a> ein. Die Erinnerungszeit hier gilt für alle deine Geräte.</p>
+      </div>
+    </main>`;
+
+  return layout({
+    title: 'Einstellungen · Haushalt',
+    bodyClass: 'app-page settings-page',
+    auth,
+    active: 'settings',
+    content,
+    scripts: ['/settings.js'],
+  });
+}
+
+function renderAdminSessions({ auth }) {
+  const content = `
+    <main class="container narrow app-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">Administration</p>
+          <h1>Sitzungen & Anfragen</h1>
+          <p class="muted">Alle aktiven Anmeldungen und offenen Anmeldeanfragen im Haushalt.</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--amber">${icons.clock}</span>
+          <div class="card-title">
+            <h2>Offene Anmeldeanfragen</h2>
+            <p>Adressen, die gerade einen Anmelde-Link angefordert haben.</p>
+          </div>
+        </div>
+
+        <div id="pending-list" class="session-list" aria-live="polite">
+          <p class="session-empty">Anfragen werden geladen …</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--green">${icons.device}</span>
+          <div class="card-title">
+            <h2>Alle Sitzungen</h2>
+            <p>Angemeldete Geräte aller Haushaltsmitglieder.</p>
+          </div>
+        </div>
+
+        <div id="session-list" class="session-list" aria-live="polite">
+          <p class="session-empty">Sitzungen werden geladen …</p>
+        </div>
+      </section>
+
+      <div class="admin-note">
+        <span>${icons.shield}</span>
+        <p>Eine Anmeldeanfrage freizugeben meldet das anfragende Gerät sofort an.
+        Sitzungen laufen nach einem Jahr ab und können jederzeit beendet werden.</p>
+      </div>
+    </main>`;
+
+  return layout({
+    title: 'Sitzungen · Haushalt',
+    bodyClass: 'admin-page',
+    auth,
+    active: 'sessions',
+    content,
+    scripts: ['/admin-sessions.js'],
   });
 }
 
@@ -473,6 +600,8 @@ module.exports = {
   renderApp,
   renderNotifications,
   renderAdmin,
+  renderAdminSessions,
+  renderSettings,
   renderForbidden,
   renderConfirmError,
   renderMessagePage,

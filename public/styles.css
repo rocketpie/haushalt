@@ -325,7 +325,9 @@ button {
 
 input[type="email"],
 input[type="text"],
+input:not([type]),
 input[type="date"],
+input[type="time"],
 input[type="search"] {
   width: 100%;
   min-height: 44px;
@@ -345,7 +347,9 @@ input::placeholder {
 
 input[type="email"]:focus,
 input[type="text"]:focus,
+input:not([type]):focus,
 input[type="date"]:focus,
+input[type="time"]:focus,
 input[type="search"]:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(47, 107, 79, 0.14);
@@ -1044,6 +1048,12 @@ input[type="checkbox"] {
   align-items: start;
 }
 
+.list-page {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+}
+
 .card {
   padding: 24px;
   border: 1px solid var(--line);
@@ -1422,6 +1432,104 @@ input[type="checkbox"] {
   margin: 0;
 }
 
+.settings-main > .card + .card,
+.admin-page .app-main > .card + .card {
+  margin-top: 20px;
+}
+
+.settings-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.field--time {
+  flex: 1 1 220px;
+  max-width: 260px;
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-form + .form-hint {
+  margin-top: 14px;
+}
+
+.session-list {
+  display: grid;
+  gap: 10px;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface-2);
+}
+
+.session-row.is-current {
+  border-color: rgba(47, 107, 79, 0.25);
+  background: var(--accent-soft);
+}
+
+.session-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-device {
+  overflow-wrap: anywhere;
+  font-size: 0.9rem;
+  font-weight: 680;
+}
+
+.session-device--email {
+  color: var(--ink);
+}
+
+.session-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+
+.session-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.session-empty {
+  margin: 0;
+  padding: 26px 16px;
+  border: 1px dashed var(--line);
+  border-radius: 14px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.86rem;
+  text-align: center;
+}
+
 .checkbox-label {
   display: flex;
   align-items: center;
@@ -1752,12 +1860,10 @@ input[type="checkbox"] {
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 920px) {
   .header-inner {
     flex-wrap: wrap;
     gap: 10px 16px;
-    width: calc(100% - 32px);
-    padding: 10px 0 8px;
   }
 
   .main-nav {
@@ -1774,6 +1880,13 @@ input[type="checkbox"] {
 
   .account-email {
     display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .header-inner {
+    width: calc(100% - 32px);
+    padding: 10px 0 8px;
   }
 
   .brand-name {
@@ -1809,25 +1922,53 @@ input[type="checkbox"] {
   }
 
   .add-form {
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
   }
 
   .add-form > input[type="email"],
-  .add-form > input[type="text"] {
-    flex-basis: 100%;
-  }
-
-  .date-field {
-    flex: 1;
-    width: auto;
-  }
-
+  .add-form > input[type="text"],
+  .add-form > input:not([type]),
+  .add-form--todo #todo-title,
+  .date-field,
   .add-form .btn-add {
-    flex: 1;
+    flex: 1 1 auto;
+    width: 100%;
+  }
+
+  .btn-add {
+    min-height: 46px;
   }
 
   .form-hint--todo {
     margin-top: 0;
+  }
+
+  .settings-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .field--time {
+    max-width: none;
+  }
+
+  .settings-actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .session-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .session-actions {
+    justify-content: flex-start;
+  }
+
+  .session-actions .btn {
+    flex: 1 1 auto;
   }
 
   .app-footer {

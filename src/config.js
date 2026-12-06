@@ -79,7 +79,7 @@ function buildConfig(env = process.env) {
     timezone: envString(env, 'HOUSEHOLD_TIMEZONE', 'Europe/Berlin'),
     reminderHour: clamp(envInt(env, 'REMINDER_HOUR', 8), 0, 23),
     loginTtlMinutes: clamp(envInt(env, 'LOGIN_TTL_MINUTES', 15), 1, 120),
-    sessionDays: clamp(envInt(env, 'SESSION_DAYS', 30), 1, 365),
+    sessionDays: clamp(envInt(env, 'SESSION_DAYS', 365), 1, 365),
     logMagicLink: envBool(env, 'LOG_MAGIC_LINK', !isProduction),
     exposeMagicLink: envBool(env, 'EXPOSE_MAGIC_LINK', !isProduction),
     vapid: {

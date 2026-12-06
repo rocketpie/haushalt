@@ -152,7 +152,7 @@ test('a new database contains exactly the seeded admin', async () => {
   assert.equal(users.length, 1);
   assert.equal(users[0].email, 'haushalt-admin@co3d.eu');
   assert.equal(users[0].is_admin, true);
-  assert.equal(store.getMeta('schema_version'), '1');
+  assert.equal(store.getMeta('schema_version'), '2');
 });
 
 test('magic link authorizes the browser token and logs the admin in', async () => {
@@ -338,6 +338,33 @@ test('shopping items record purchases and feed the history/suggestions', async (
   assert.equal(afterClear.data.history.length, 1);
 });
 
+test('shopping and todos live on separate pages', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const shopping = await api.request('/einkauf');
+  assert.equal(shopping.response.status, 200);
+  assert.match(shopping.data, /id="shopping-form"/);
+  assert.doesNotMatch(shopping.data, /id="todo-form"/);
+  assert.match(shopping.data, /href="\/todos"/);
+
+  const todos = await api.request('/todos');
+  assert.equal(todos.response.status, 200);
+  assert.match(todos.data, /id="todo-form"/);
+  assert.doesNotMatch(todos.data, /id="shopping-form"/);
+
+  const home = await api.request('/');
+  assert.equal(home.response.status, 200);
+  assert.match(home.data, /id="shopping-form"/);
+  assert.doesNotMatch(home.data, /id="todo-form"/);
+
+  const anonymous = client();
+  const redirect = await anonymous.request('/todos');
+  assert.equal(redirect.response.status, 302);
+  assert.equal(redirect.response.headers.get('location'), '/login');
+});
+
 test('todos accept dates and keep completion history', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
@@ -432,6 +459,42 @@ test('due todos produce exactly one reminder at the configured hour', async () =
   assert.ok(store.getTodo(dueToday.id).reminded_at);
 });
 
+test('each household member gets reminders at their own configured time', async () => {
+  const { store, config, pushService, pushCalls } = await makeSetup();
+  const reminders = createReminderService({ store, pushService, config, logger: silent });
+
+  const member = store.addUser('member@example.org');
+  store.setUserReminderTime(member.email, 18, 15);
+
+  const noon = new Date('2026-12-05T12:00:00Z');
+  const today = localDate('Europe/Berlin', noon);
+  const todo = store.addTodo({
+    title: 'Heute fällig',
+    dueDate: today,
+    email: 'haushalt-admin@co3d.eu',
+  });
+
+  const beforeMember = await reminders.checkNow(new Date('2026-12-05T16:00:00Z')); // 17:00 Berlin
+  assert.equal(beforeMember.checked, 1);
+  assert.equal(beforeMember.sent, 1);
+  assert.equal(pushCalls.filter((call) => call.email === 'haushalt-admin@co3d.eu').length, 1);
+  assert.equal(pushCalls.filter((call) => call.email === 'member@example.org').length, 0);
+
+  const stillBeforeMember = await reminders.checkNow(new Date('2026-12-05T17:10:00Z')); // 18:10 Berlin
+  assert.equal(stillBeforeMember.checked, 0);
+  assert.equal(pushCalls.filter((call) => call.email === 'member@example.org').length, 0);
+
+  const memberTime = await reminders.checkNow(new Date('2026-12-05T17:20:00Z')); // 18:20 Berlin
+  assert.equal(memberTime.checked, 1);
+  assert.equal(memberTime.sent, 1);
+  assert.equal(pushCalls.filter((call) => call.email === 'member@example.org').length, 1);
+  assert.ok(store.getTodo(todo.id).reminded_at);
+
+  const repeated = await reminders.checkNow(new Date('2026-12-05T17:30:00Z'));
+  assert.equal(repeated.checked, 0);
+  assert.equal(pushCalls.length, 2);
+});
+
 test('push subscriptions are stored and test notifications use them', async () => {
   const { client, loginAs, store, pushCalls } = await makeSetup();
   const api = client();
@@ -519,6 +582,171 @@ test('push status reports server-side subscriptions without exposing endpoints',
   assert.equal(filled.data.devices.length, 1);
   assert.equal(filled.data.devices[0].endpointHost, 'push.example.org');
   assert.equal(JSON.stringify(filled.data).includes('secret-token'), false);
+});
+
+test('users can configure an individual reminder time on the settings page', async () => {
+  const { client, loginAs, store } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const page = await api.request('/einstellungen');
+  assert.equal(page.response.status, 200);
+  assert.match(page.data, /id="reminder-form"/);
+  assert.match(page.data, /id="session-list"/);
+  assert.match(page.data, /\/settings\.js/);
+
+  const initial = await api.request('/api/settings');
+  assert.equal(initial.response.status, 200);
+  assert.equal(initial.data.reminderTime, '08:00');
+  assert.equal(initial.data.defaultReminderTime, '08:00');
+  assert.equal(initial.data.customReminderTime, false);
+
+  const invalid = await api.request('/api/settings', {
+    method: 'PATCH',
+    body: { reminder_time: '25:00' },
+  });
+  assert.equal(invalid.response.status, 400);
+
+  const saved = await api.request('/api/settings', {
+    method: 'PATCH',
+    body: { reminder_time: '07:30' },
+  });
+  assert.equal(saved.response.status, 200);
+  assert.equal(saved.data.reminderTime, '07:30');
+  assert.equal(saved.data.customReminderTime, true);
+  assert.equal(store.getUserSettings('haushalt-admin@co3d.eu').reminder_minute, 30);
+
+  const pushStatus = await api.request('/api/push/status');
+  assert.equal(pushStatus.data.reminderHour, 7);
+  assert.equal(pushStatus.data.reminderMinute, 30);
+  assert.equal(pushStatus.data.reminderTime, '07:30');
+
+  const reset = await api.request('/api/settings', {
+    method: 'PATCH',
+    body: { reminder_time: null },
+  });
+  assert.equal(reset.response.status, 200);
+  assert.equal(reset.data.reminderTime, '08:00');
+  assert.equal(reset.data.customReminderTime, false);
+});
+
+test('sessions last a year, are listed, and can be revoked by their owner', async () => {
+  const { client, loginAs, store } = await makeSetup();
+  const first = client();
+  await loginAs(first, 'haushalt-admin@co3d.eu');
+
+  const listed = await first.request('/api/sessions');
+  assert.equal(listed.response.status, 200);
+  assert.equal(listed.data.sessions.length, 1);
+  const firstSession = listed.data.sessions[0];
+  assert.equal(firstSession.id, listed.data.currentSessionId);
+
+  const token = store.getLoginTokenById(firstSession.id);
+  const days = (Date.parse(token.expires_at) - Date.parse(token.authorized_at)) / 86_400_000;
+  assert.ok(days > 364 && days <= 366, `expected a one-year session, got ${days} days`);
+
+  const second = client();
+  await loginAs(second, 'haushalt-admin@co3d.eu');
+
+  const both = await first.request('/api/sessions');
+  assert.equal(both.data.sessions.length, 2);
+  const other = both.data.sessions.find((session) => session.id !== both.data.currentSessionId);
+
+  const removedOther = await first.request(`/api/sessions/${other.id}`, { method: 'DELETE' });
+  assert.equal(removedOther.response.status, 200);
+  assert.equal(removedOther.data.current, false);
+  const secondAfter = await second.request('/api/session');
+  assert.equal(secondAfter.response.status, 401);
+
+  const removedSelf = await first.request(`/api/sessions/${firstSession.id}`, { method: 'DELETE' });
+  assert.equal(removedSelf.response.status, 200);
+  assert.equal(removedSelf.data.current, true);
+  const firstAfter = await first.request('/api/session');
+  assert.equal(firstAfter.response.status, 401);
+});
+
+test('admins can list sessions and pending requests, then approve or remove them', async () => {
+  const { client, loginAs } = await makeSetup();
+  const admin = client();
+  await loginAs(admin, 'haushalt-admin@co3d.eu');
+
+  await admin.request('/api/admin/users', {
+    method: 'POST',
+    body: { email: 'member@example.org' },
+  });
+
+  const member = client();
+  const request = await member.request('/api/auth/request', {
+    method: 'POST',
+    body: { email: 'member@example.org' },
+  });
+  assert.equal(request.response.status, 200);
+
+  const page = await admin.request('/admin/sessions');
+  assert.equal(page.response.status, 200);
+  assert.match(page.data, /id="pending-list"/);
+  assert.match(page.data, /id="session-list"/);
+  assert.match(page.data, /\/admin-sessions\.js/);
+
+  const before = await admin.request('/api/admin/sessions');
+  assert.equal(before.response.status, 200);
+  assert.equal(before.data.pending.length, 1);
+  assert.equal(before.data.sessions.length, 1);
+  assert.equal(before.data.pending[0].email, 'member@example.org');
+  const pendingId = before.data.pending[0].id;
+
+  const stillPending = await member.request('/api/session');
+  assert.equal(stillPending.response.status, 401);
+
+  const approved = await admin.request(`/api/admin/sessions/${pendingId}/approve`, {
+    method: 'POST',
+  });
+  assert.equal(approved.response.status, 200);
+
+  const memberSession = await member.request('/api/session');
+  assert.equal(memberSession.response.status, 200);
+  assert.equal(memberSession.data.email, 'member@example.org');
+
+  const afterApprove = await admin.request('/api/admin/sessions');
+  assert.equal(afterApprove.data.pending.length, 0);
+  assert.equal(afterApprove.data.sessions.length, 2);
+
+  const forbidden = await member.request('/api/admin/sessions');
+  assert.equal(forbidden.response.status, 403);
+
+  const memberToken = afterApprove.data.sessions.find(
+    (session) => session.email === 'member@example.org',
+  );
+  const adminToken = afterApprove.data.sessions.find(
+    (session) => session.email === 'haushalt-admin@co3d.eu',
+  );
+
+  const forbiddenDelete = await member.request(`/api/admin/sessions/${adminToken.id}`, {
+    method: 'DELETE',
+  });
+  assert.equal(forbiddenDelete.response.status, 403);
+
+  const removed = await admin.request(`/api/admin/sessions/${memberToken.id}`, {
+    method: 'DELETE',
+  });
+  assert.equal(removed.response.status, 200);
+  assert.equal(removed.data.current, false);
+  const memberAfter = await member.request('/api/session');
+  assert.equal(memberAfter.response.status, 401);
+
+  const secondMember = client();
+  await secondMember.request('/api/auth/request', {
+    method: 'POST',
+    body: { email: 'member@example.org' },
+  });
+  const pendingAgain = await admin.request('/api/admin/sessions');
+  assert.equal(pendingAgain.data.pending.length, 1);
+  const discarded = await admin.request(`/api/admin/sessions/${pendingAgain.data.pending[0].id}`, {
+    method: 'DELETE',
+  });
+  assert.equal(discarded.response.status, 200);
+  const discardedStatus = await secondMember.request('/api/auth/status');
+  assert.equal(discardedStatus.data.status, 'none');
 });
 
 test('health reports mail configuration and SMTP_PASS_B64 decodes', async () => {

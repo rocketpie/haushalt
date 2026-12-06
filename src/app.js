@@ -6,23 +6,27 @@ const express = require('express');
 const {
   addDays,
   addMinutes,
+  formatTimeString,
   isValidDateString,
   isValidEmail,
   localDate,
   normalizeEmail,
   nowIso,
+  parseTimeString,
   randomToken,
   sha256,
   truncate,
 } = require('./util');
 const {
   renderAdmin,
+  renderAdminSessions,
   renderApp,
   renderConfirmError,
   renderForbidden,
   renderLogin,
   renderMessagePage,
   renderNotifications,
+  renderSettings,
 } = require('./views');
 
 const DAY_MS = 86_400_000;
@@ -123,6 +127,13 @@ function attachSession(store, config) {
       if (session) {
         req.auth = session;
         req.sessionRawToken = rawToken;
+
+        // Keep "last active" useful without writing on every API poll.
+        const lastSeen = session.lastSeenAt ? Date.parse(session.lastSeenAt) : 0;
+        if (session.status === 'authorized' && Date.now() - lastSeen > 15 * 60_000) {
+          store.touchLoginToken(session.id);
+          session.lastSeenAt = nowIso();
+        }
       } else {
         clearSessionCookie(res, config);
       }
@@ -249,17 +260,36 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
 
   // ---------------------------------------------------------------- pages
 
-  app.get('/', (req, res) => {
-    if (req.auth?.status === 'authorized') {
-      return res.send(renderApp({ auth: req.auth, timezone: config.timezone }));
-    }
-    res.send(
+  function loginPage(req, res) {
+    return res.send(
       renderLogin({
         auth: req.auth,
         pendingEmail: req.auth?.status === 'pending' ? req.auth.email : '',
         ttlMinutes: config.loginTtlMinutes,
       }),
     );
+  }
+
+  function appPage(view) {
+    return (req, res) => {
+      if (req.auth?.status !== 'authorized') return res.redirect('/login');
+      res.send(renderApp({ auth: req.auth, timezone: config.timezone, view }));
+    };
+  }
+
+  app.get('/', (req, res) => {
+    if (req.auth?.status === 'authorized') {
+      return res.send(renderApp({ auth: req.auth, timezone: config.timezone, view: 'shopping' }));
+    }
+    loginPage(req, res);
+  });
+
+  app.get('/einkauf', appPage('shopping'));
+  app.get('/todos', appPage('todos'));
+
+  app.get('/einstellungen', (req, res) => {
+    if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
+    res.send(renderSettings({ auth: req.auth }));
   });
 
   app.get('/login', (req, res) => {
@@ -283,6 +313,12 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
     if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
     if (!req.auth.isAdmin) return res.status(403).send(renderForbidden());
     res.send(renderAdmin({ auth: req.auth }));
+  });
+
+  app.get('/admin/sessions', (req, res) => {
+    if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
+    if (!req.auth.isAdmin) return res.status(403).send(renderForbidden());
+    res.send(renderAdminSessions({ auth: req.auth }));
   });
 
   app.get('/benachrichtigungen', (req, res) => {
@@ -423,6 +459,8 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
       tokenHash: sha256(rawToken),
       email,
       expiresAt,
+      userAgent: req.get('user-agent'),
+      ip: req.ip,
     });
     setSessionCookie(res, config, rawToken);
 
@@ -465,6 +503,68 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
     if (req.auth) store.deleteLoginToken(req.auth.id);
     clearSessionCookie(res, config);
     res.json({ ok: true });
+  });
+
+  // -------------------------------------------------------------- settings API
+
+  function settingsPayload(email) {
+    const settings = store.getUserSettings(email);
+    const hour = settings ? settings.reminder_hour : config.reminderHour;
+    const minute = settings ? settings.reminder_minute : 0;
+    return {
+      email,
+      reminderTime: formatTimeString(hour, minute),
+      defaultReminderTime: formatTimeString(config.reminderHour),
+      customReminderTime: Boolean(settings),
+      timezone: config.timezone,
+    };
+  }
+
+  app.get('/api/settings', requireApiAuth, (req, res) => {
+    res.json(settingsPayload(req.auth.email));
+  });
+
+  app.patch('/api/settings', requireApiAuth, (req, res) => {
+    const raw = req.body?.reminder_time;
+
+    if (raw === null || raw === '') {
+      store.deleteUserSettings(req.auth.email);
+      return res.json(settingsPayload(req.auth.email));
+    }
+
+    const time = parseTimeString(raw);
+    if (!time) {
+      return res.status(400).json({ error: 'Bitte gib eine gültige Uhrzeit an.' });
+    }
+
+    store.setUserReminderTime(req.auth.email, time.hour, time.minute);
+    res.json(settingsPayload(req.auth.email));
+  });
+
+  // -------------------------------------------------------------- sessions API
+
+  app.get('/api/sessions', requireApiAuth, (req, res) => {
+    res.json({
+      sessions: store.listSessionsForEmail(req.auth.email),
+      currentSessionId: req.auth.id,
+    });
+  });
+
+  app.delete('/api/sessions/:id', requireApiAuth, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültige Sitzung.' });
+    }
+
+    const token = store.getLoginTokenById(id);
+    if (!token || normalizeEmail(token.email) !== normalizeEmail(req.auth.email)) {
+      return res.status(404).json({ error: 'Sitzung nicht gefunden.' });
+    }
+
+    const current = id === req.auth.id;
+    store.deleteLoginToken(id);
+    if (current) clearSessionCookie(res, config);
+    res.json({ ok: true, current });
   });
 
   // --------------------------------------------------------------- shopping API
@@ -614,6 +714,9 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
 
   app.get('/api/push/status', requireApiAuth, (req, res) => {
     const subscriptions = store.listPushSubscriptionsForEmail(req.auth.email);
+    const settings = store.getUserSettings(req.auth.email);
+    const reminderHour = settings ? settings.reminder_hour : config.reminderHour;
+    const reminderMinute = settings ? settings.reminder_minute : 0;
     res.json({
       subscriptionCount: subscriptions.length,
       // Only the push service host is exposed, never the capability URL.
@@ -622,7 +725,9 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
         userAgent: subscription.user_agent,
         createdAt: subscription.created_at,
       })),
-      reminderHour: config.reminderHour,
+      reminderHour,
+      reminderMinute,
+      reminderTime: formatTimeString(reminderHour, reminderMinute),
       timezone: config.timezone,
       now: nowIso(),
     });
@@ -725,6 +830,51 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
 
     store.removeUser(id);
     res.json({ ok: true });
+  });
+
+  app.get('/api/admin/sessions', requireApiAdmin, (req, res) => {
+    res.json({
+      sessions: store.listAllSessions(),
+      pending: store.listPendingRequests(),
+      currentSessionId: req.auth.id,
+    });
+  });
+
+  app.post('/api/admin/sessions/:id/approve', requireApiAdmin, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültige Anmeldeanfrage.' });
+    }
+
+    const token = store.getLoginTokenById(id);
+    if (!token) return res.status(404).json({ error: 'Anmeldeanfrage nicht gefunden.' });
+    if (token.status !== 'pending') {
+      return res.status(409).json({ error: 'Diese Anmeldeanfrage ist nicht mehr offen.' });
+    }
+    if (token.expires_at <= nowIso()) {
+      return res.status(409).json({ error: 'Diese Anmeldeanfrage ist abgelaufen.' });
+    }
+    if (!store.findUserByEmail(token.email)) {
+      return res.status(409).json({ error: 'Diese Adresse ist nicht freigeschaltet.' });
+    }
+
+    store.authorizeLoginToken(id, nowIso(addDays(new Date(), config.sessionDays)));
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/sessions/:id', requireApiAdmin, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültige Sitzung.' });
+    }
+    if (!store.getLoginTokenById(id)) {
+      return res.status(404).json({ error: 'Sitzung nicht gefunden.' });
+    }
+
+    const current = id === req.auth.id;
+    store.deleteLoginToken(id);
+    if (current) clearSessionCookie(res, config);
+    res.json({ ok: true, current });
   });
 
   // ---------------------------------------------------------------- fallbacks

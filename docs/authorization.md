@@ -46,7 +46,7 @@ sequenceDiagram
     B->>S: GET /auth/confirm?c=<code>
     S->>D: mark code used, set token status=authorized
     alt request has the matching browser cookie
-        S-->>B: Set-Cookie (30 days) + redirect to /
+        S-->>B: Set-Cookie (session lifetime) + redirect to /
     else link was opened in another browser
         S-->>B: "confirmed" page
         Note over B: the browser that requested the link<br/>is authorized and can log in
@@ -91,7 +91,7 @@ its browser token.
   between request and confirmation cannot log in.
 - The confirmation is marked as used and the linked token is changed from
   `pending` to `authorized`. Its expiry is extended to `SESSION_DAYS`
-  (default: 30 days).
+  (default: 365 days).
 - **If the request carries the matching browser token cookie**, the cookie is
   refreshed and the browser is redirected to `/?welcome=1`.
 - **If the link is opened in another browser** (common with desktop e-mail
@@ -140,8 +140,28 @@ user with `is_admin = 1`. The page loads its data from:
 | `DELETE` | `/api/admin/users/:id` | Remove a whitelist entry. |
 
 Admins cannot demote or delete the last remaining admin. Removing a user also
-deletes that user's login tokens and push subscriptions, so access ends
-immediately.
+deletes that user's login tokens, settings, reminder claims and push
+subscriptions, so access ends immediately.
+
+### Sessions and pending requests
+
+Every user can review and revoke their own sessions under `/einstellungen`:
+
+| Method | Route | Effect |
+| --- | --- | --- |
+| `GET` | `/api/sessions` | List the caller's active sessions plus the current session id. |
+| `DELETE` | `/api/sessions/:id` | Revoke one of the caller's sessions. |
+
+Admins additionally get `/admin/sessions`:
+
+| Method | Route | Effect |
+| --- | --- | --- |
+| `GET` | `/api/admin/sessions` | List all active sessions and open login requests. |
+| `POST` | `/api/admin/sessions/:id/approve` | Authorize a pending request without the e-mail link. |
+| `DELETE` | `/api/admin/sessions/:id` | Revoke a session or discard a pending request. |
+
+The login page polls `/api/auth/status`, so a browser whose request was approved
+by an admin is logged in without reloading manually.
 
 ## Security properties and limits
 
@@ -165,7 +185,7 @@ immediately.
 | --- | --- | --- |
 | `ADMIN_EMAIL` | `haushalt-admin@co3d.eu` | Seeded only when the database is new. |
 | `LOGIN_TTL_MINUTES` | `15` | Lifetime of a pending login/confirmation. |
-| `SESSION_DAYS` | `30` | Lifetime of an authorized session. |
+| `SESSION_DAYS` | `365` | Lifetime of an authorized session (up to one year). |
 | `BASE_URL` | request origin | Origin used in e-mail links. Set to `https://haushalt.co3d.eu` in production. |
 | `SMTP_*`, `MAIL_FROM` | – | E-mail delivery. Without SMTP, development prints the link instead. |
 | `EXPOSE_MAGIC_LINK` / `LOG_MAGIC_LINK` | on in development | Makes local testing possible without a mailbox. Never enable in production. |
