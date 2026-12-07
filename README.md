@@ -5,6 +5,8 @@ A small, self-hosted household secretary for **haushalt.co3d.eu**:
 - shared **Einkaufsliste** with checkboxes, purchase history and autocomplete,
 - shared **To-dos** with an optional due date and push reminders on that date,
 - separate mobile-friendly pages for shopping and To-dos,
+- optional **assistant** for natural-language additions like “unser übliches
+  Frühstück”, grounded in the shared purchase history,
 - **/einstellungen** with a personal reminder time and session management,
 - passwordless e-mail login with a whitelist,
 - **/admin/users** for managing the whitelist and **/admin/sessions** for active
@@ -144,14 +146,24 @@ branches.
     "user": "haushalt-admin@co3d.eu",
     "pass": "mailbox-app-password",
     "from": "Haushalt <haushalt-admin@co3d.eu>"
+  },
+  "assistant": {
+    "provider": "openai",
+    "baseUrl": "https://opencode.ai/inference/go",
+    "apiKey": "opencode-go-api-key",
+    "model": "gpt-6-luna",
+    "timeoutMs": 15000
   }
 }
 ```
 
 The password is base64-encoded as `SMTP_PASS_B64` so quotes, spaces and `#`
-survive the env-file format. The generated file is mode `600` locally and on
-the publish account; the host installs it mode `0600`. It is not included in
-the image archive or in `website.json`/`meta.json`.
+survive the env-file format. The optional `assistant` block is emitted as
+`ASSISTANT_PROVIDER`, `ASSISTANT_BASE_URL`, `ASSISTANT_API_KEY`,
+`ASSISTANT_MODEL` and `ASSISTANT_TIMEOUT_MS`. Set
+`"provider": "none"` to hide the assistant. The generated file is mode `600`
+locally and on the publish account; the host installs it mode `0600`. It is not
+included in the image archive or in `website.json`/`meta.json`.
 
 Do not put secrets in `website.json` and do not copy `.env` files into the
 image. Image layers and archives are retained and readable by anyone with
@@ -230,6 +242,11 @@ contains a commented list.
 | `DB_PATH` | `$DATA_DIR/haushalt.sqlite` | Explicit database path. |
 | `HOUSEHOLD_TIMEZONE` | `Europe/Berlin` | Time zone for dates/reminders. |
 | `REMINDER_HOUR` | `8` | Default local hour for reminders; each user can override it in the settings page. |
+| `ASSISTANT_PROVIDER` | `mock` | `mock`, `openai` or `none`. |
+| `ASSISTANT_BASE_URL` | `https://opencode.ai/inference/go` | Base URL of an OpenAI-compatible endpoint. |
+| `ASSISTANT_API_KEY` | – | Bearer key for the assistant provider. |
+| `ASSISTANT_MODEL` | `gpt-6-luna` | Model ID used by the assistant. |
+| `ASSISTANT_TIMEOUT_MS` | `15000` | Assistant request timeout. |
 | `LOGIN_TTL_MINUTES` | `15` | Magic-link lifetime. |
 | `SESSION_DAYS` | `365` | Session lifetime (up to one year). |
 | `ADMIN_EMAIL` | `haushalt-admin@co3d.eu` | Seeded once, only for a new database. |
@@ -263,6 +280,49 @@ contains a commented list.
   pending login requests and allows approving or deleting them. Removing a user
   revokes their sessions and push subscriptions.
 
+## Assistant
+
+The assistant turns a sentence into a small, reviewable proposal for the
+shopping list or the To-dos. It is grounded in the shared purchase history, so
+“unser übliches Frühstück” means “the breakfast-like items this household
+actually buys”, not a hardcoded list.
+
+By default (`ASSISTANT_PROVIDER=mock`) it runs a deterministic local demo with
+no network access or API key. This keeps the feature usable and testable out of
+the box. Set `ASSISTANT_PROVIDER=none` to hide it.
+
+For a real model, point it at any OpenAI-compatible chat completions endpoint.
+The default example uses OpenCode Go:
+
+```bash
+ASSISTANT_PROVIDER=openai
+ASSISTANT_BASE_URL=https://opencode.ai/inference/go
+ASSISTANT_API_KEY=<OpenCode Go API key>
+ASSISTANT_MODEL=gpt-6-luna
+```
+
+The app calls `<base>/openai/v1/chat/completions`. A plain OpenAI-compatible
+base such as `https://api.openai.com/v1` also works if `ASSISTANT_MODEL` names a
+model that endpoint serves through Chat Completions.
+
+OpenCode Go translates every text model across its API families, so the Chat
+Completions adapter can use `gpt-6-luna` through Go. The Console endpoint
+(`https://opencode.ai/inference`) is different: there, GPT-5/6 models are
+Responses-only and would need a separate adapter; use a Chat Completions model
+such as `deepseek-v4.1-flash` instead. The Go usage note and source are in
+[docs/decisions.md](docs/decisions.md).
+
+The model only proposes. The user reviews the list and clicks “Übernehmen”
+before anything is written. The assistant can add items and To-dos, but it
+cannot delete, complete or purchase anything. When a real provider is used, the
+aggregated purchase history and the user's message are sent to that provider.
+
+For the website deployment, put the optional `assistant` block from
+`config.example.json` into `~/.haushalt/config.json`. `deploy.ps1` emits the
+`ASSISTANT_*` values into the same mode-600 `environment.env`. Without an
+`assistant` block the app keeps the `mock` default; set `"provider": "none"` to
+hide the assistant instead.
+
 ## Tests
 
 ```bash
@@ -287,6 +347,7 @@ src/
   mailer.js       SMTP / magic-link e-mail
   push.js         VAPID keys, Web Push delivery
   reminders.js    due-To-do scheduler
+  assistant.js    assistant context, mock/model adapter, plan validation
   views.js        server-rendered pages
 public/
   app.js, login.js, admin.js, admin-sessions.js, settings.js, notifications.js

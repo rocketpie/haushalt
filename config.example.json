@@ -7,5 +7,12 @@
     "user": "haushalt-admin@co3d.eu",
     "pass": "replace-with-mailbox-app-password",
     "from": "Haushalt <haushalt-admin@co3d.eu>"
+  },
+  "assistant": {
+    "provider": "openai",
+    "baseUrl": "https://opencode.ai/inference/go",
+    "apiKey": "replace-with-opencode-go-api-key",
+    "model": "gpt-6-luna",
+    "timeoutMs": 15000
   }
 }

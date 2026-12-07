@@ -28,6 +28,7 @@ const {
   renderNotifications,
   renderSettings,
 } = require('./views');
+const { AssistantError, createAssistant } = require('./assistant');
 
 const DAY_MS = 86_400_000;
 
@@ -221,12 +222,17 @@ function requireApiAdmin(req, res, next) {
   next();
 }
 
-function createApp({ store, config, mailer, pushService, logger = console }) {
+function createApp({ store, config, mailer, pushService, assistant, logger = console }) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy);
 
   const limiter = createRateLimiter();
+  const assistantService = assistant || createAssistant({ config, store });
+  const assistantInfo = {
+    enabled: assistantService.enabled,
+    provider: assistantService.provider,
+  };
 
   app.use(securityHeaders(config));
   app.use(
@@ -273,13 +279,27 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
   function appPage(view) {
     return (req, res) => {
       if (req.auth?.status !== 'authorized') return res.redirect('/login');
-      res.send(renderApp({ auth: req.auth, timezone: config.timezone, view }));
+      res.send(
+        renderApp({
+          auth: req.auth,
+          timezone: config.timezone,
+          view,
+          assistant: assistantInfo,
+        }),
+      );
     };
   }
 
   app.get('/', (req, res) => {
     if (req.auth?.status === 'authorized') {
-      return res.send(renderApp({ auth: req.auth, timezone: config.timezone, view: 'shopping' }));
+      return res.send(
+        renderApp({
+          auth: req.auth,
+          timezone: config.timezone,
+          view: 'shopping',
+          assistant: assistantInfo,
+        }),
+      );
     }
     loginPage(req, res);
   });
@@ -565,6 +585,58 @@ function createApp({ store, config, mailer, pushService, logger = console }) {
     store.deleteLoginToken(id);
     if (current) clearSessionCookie(res, config);
     res.json({ ok: true, current });
+  });
+
+  // -------------------------------------------------------------- assistant API
+
+  app.post('/api/assistant', requireApiAuth, async (req, res) => {
+    if (!assistantService.enabled) {
+      return res.status(503).json({ error: 'Der Assistent ist nicht konfiguriert.' });
+    }
+
+    const text = truncate(req.body?.text, 500);
+    if (!text) {
+      return res.status(400).json({ error: 'Bitte gib ein, was du hinzufügen möchtest.' });
+    }
+
+    const limit = limiter.hit(`assistant:${req.auth.email}`, 20, 60_000);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfter || 60));
+      return res.status(429).json({ error: 'Zu viele Anfragen. Bitte kurz warten.' });
+    }
+
+    try {
+      const proposal = await assistantService.propose({ text, email: req.auth.email });
+      res.json({ proposal });
+    } catch (error) {
+      const status = error instanceof AssistantError ? error.status : 502;
+      logger.warn?.(`[assistant] ${error?.detail || error?.message || 'unknown error'}`);
+      res.status(status).json({
+        error:
+          error instanceof AssistantError
+            ? error.message
+            : 'Der Assistent ist gerade nicht erreichbar.',
+      });
+    }
+  });
+
+  app.post('/api/assistant/apply', requireApiAuth, (req, res) => {
+    if (!assistantService.enabled) {
+      return res.status(503).json({ error: 'Der Assistent ist nicht konfiguriert.' });
+    }
+
+    const plan = req.body?.proposal || req.body;
+    if (!plan || typeof plan !== 'object' || Array.isArray(plan)) {
+      return res.status(400).json({ error: 'Ungültiger Vorschlag.' });
+    }
+
+    try {
+      const result = assistantService.apply({ plan, email: req.auth.email });
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      logger.warn?.(`[assistant] apply: ${error?.detail || error?.message || 'unknown error'}`);
+      res.status(500).json({ error: 'Der Vorschlag konnte nicht übernommen werden.' });
+    }
   });
 
   // --------------------------------------------------------------- shopping API

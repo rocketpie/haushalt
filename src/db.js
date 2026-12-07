@@ -452,6 +452,21 @@ class Store {
       .map((row) => row.name);
   }
 
+  shoppingPurchaseStats(limit = 200) {
+    return this.db
+      .prepare(
+        `SELECT name,
+                COUNT(*) AS count,
+                MAX(purchased_on) AS last_purchased_on,
+                MAX(purchased_at) AS last_purchased_at
+         FROM shopping_history
+         GROUP BY name COLLATE NOCASE
+         ORDER BY count DESC, last_purchased_at DESC
+         LIMIT ?`,
+      )
+      .all(limit);
+  }
+
   // -------------------------------------------------------------------- todos
 
   listTodos() {

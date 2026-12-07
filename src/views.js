@@ -26,6 +26,7 @@ const icons = {
   clock: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3.2 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   device: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="13" height="10" rx="1.8" stroke="currentColor" stroke-width="1.8"/><path d="M7 19h6M10 15v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="17" y="9" width="4" height="9" rx="1.2" stroke="currentColor" stroke-width="1.6"/></svg>`,
   settings: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="12" cy="12" r="3.1" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5v2.2M12 18.3v2.2M4.6 7.8l1.9 1.1M17.5 15.1l1.9 1.1M4.6 16.2l1.9-1.1M17.5 8.9l1.9-1.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  sparkles: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m18.5 15 .6 1.9 1.9.6-1.9.6-.6 1.9-.6-1.9-1.9-.6 1.9-.6.6-1.9Z" fill="currentColor"/></svg>`,
 };
 
 function brand() {
@@ -249,7 +250,37 @@ function pushCard() {
     </section>`;
 }
 
-function renderApp({ auth, timezone, view = 'shopping' }) {
+function assistantCard(assistant) {
+  if (!assistant?.enabled) return '';
+  const badge =
+    assistant.provider === 'mock'
+      ? '<span class="assistant-badge" title="Lokaler Demo-Modus ohne Netzwerk">Demo</span>'
+      : '';
+
+  return `
+    <section class="card assistant-card" id="assistant" aria-labelledby="assistant-title">
+      <div class="card-head">
+        <span class="card-icon card-icon--assistant">${icons.sparkles}</span>
+        <div class="card-title">
+          <h2 id="assistant-title">Assistent</h2>
+          <p>Sag einfach, was du brauchst.</p>
+        </div>
+        ${badge}
+      </div>
+
+      <form id="assistant-form" class="add-form" autocomplete="off">
+        <label class="sr-only" for="assistant-text">Was möchtest du hinzufügen?</label>
+        <input id="assistant-text" name="text" type="text" maxlength="500" required
+               placeholder="z. B. Unser übliches Frühstück">
+        <button type="submit" class="btn btn-primary btn-add">${icons.sparkles}<span>Fragen</span></button>
+      </form>
+      <p class="form-hint">Auch: „Morgen Müll rausbringen“ oder „Milch und Eier“.</p>
+
+      <div id="assistant-proposal" class="assistant-proposal" aria-live="polite" hidden></div>
+    </section>`;
+}
+
+function renderApp({ auth, timezone, view = 'shopping', assistant = null }) {
   const shopping = view !== 'todos';
   const hour = localHour(timezone);
   const greeting = hour < 11 ? 'Guten Morgen' : hour < 18 ? 'Guten Tag' : 'Guten Abend';
@@ -271,6 +302,8 @@ function renderApp({ auth, timezone, view = 'shopping' }) {
           }</p>
         </div>
       </section>
+
+      ${assistantCard(assistant)}
 
       ${pushCard()}
 

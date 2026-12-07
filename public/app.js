@@ -439,6 +439,144 @@
     }
   });
 
+  // -------------------------------------------------------------- assistant
+
+  const assistantForm = $('#assistant-form');
+  const assistantText = $('#assistant-text');
+  const assistantProposal = $('#assistant-proposal');
+
+  function renderAssistantProposal(proposal) {
+    if (!assistantProposal) return;
+    assistantProposal.replaceChildren();
+    if (!proposal) {
+      assistantProposal.hidden = true;
+      return;
+    }
+    assistantProposal.hidden = false;
+
+    if (proposal.reply) {
+      assistantProposal.append(el('p', 'assistant-reply', proposal.reply));
+    }
+
+    const controls = [];
+    const list = el('div', 'proposal-list');
+
+    for (const item of proposal.shopping || []) {
+      const row = el('label', 'proposal-item');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = true;
+      checkbox.setAttribute('aria-label', `${item.name} übernehmen`);
+      row.append(checkbox, el('span', 'proposal-name', item.name));
+      row.append(
+        el(
+          'span',
+          `proposal-meta proposal-meta--${item.source === 'history' ? 'history' : 'new'}`,
+          item.source === 'history' ? `${item.count}× gekauft` : 'neu',
+        ),
+      );
+      list.append(row);
+      controls.push({ kind: 'shopping', item, checkbox });
+    }
+
+    for (const todo of proposal.todos || []) {
+      const row = el('label', 'proposal-item');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = true;
+      checkbox.setAttribute('aria-label', `${todo.title} übernehmen`);
+      row.append(checkbox, el('span', 'proposal-name', todo.title));
+      row.append(
+        el('span', 'proposal-meta', todo.due_date ? formatDate(todo.due_date) : 'To-do'),
+      );
+      list.append(row);
+      controls.push({ kind: 'todo', item: todo, checkbox });
+    }
+
+    if (controls.length > 0) assistantProposal.append(list);
+
+    const actions = el('div', 'assistant-actions');
+
+    if (controls.length > 0) {
+      const apply = el('button', 'btn btn-primary btn-small', 'Übernehmen');
+      apply.type = 'button';
+      apply.addEventListener('click', async () => {
+        const shopping = controls
+          .filter((control) => control.kind === 'shopping' && control.checkbox.checked)
+          .map((control) => ({ name: control.item.name, source: control.item.source }));
+        const todos = controls
+          .filter((control) => control.kind === 'todo' && control.checkbox.checked)
+          .map((control) => ({
+            title: control.item.title,
+            due_date: control.item.due_date,
+          }));
+
+        if (shopping.length === 0 && todos.length === 0) {
+          toast('Nichts ausgewählt.', 'info');
+          return;
+        }
+
+        apply.disabled = true;
+        try {
+          const result = await api('/api/assistant/apply', {
+            method: 'POST',
+            body: { shopping, todos },
+          });
+          await loadAll();
+          const applied =
+            (result.applied?.shopping?.length || 0) + (result.applied?.todos?.length || 0);
+          toast(
+            applied > 0 ? `${applied} übernommen.` : 'Nichts Neues hinzugefügt.',
+            applied > 0 ? 'success' : 'info',
+          );
+          assistantProposal.hidden = true;
+          assistantProposal.replaceChildren();
+          if (assistantText) {
+            assistantText.value = '';
+            assistantText.focus();
+          }
+        } catch (error) {
+          apply.disabled = false;
+          toast(error.message, 'error');
+        }
+      });
+      actions.append(apply);
+    }
+
+    const dismiss = el('button', 'btn btn-ghost btn-small', 'Verwerfen');
+    dismiss.type = 'button';
+    dismiss.addEventListener('click', () => {
+      assistantProposal.hidden = true;
+      assistantProposal.replaceChildren();
+    });
+    actions.append(dismiss);
+    assistantProposal.append(actions);
+  }
+
+  if (assistantForm) {
+    assistantForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const text = assistantText.value.trim();
+      if (!text) return;
+
+      const button = assistantForm.querySelector('button[type="submit"]');
+      button.disabled = true;
+      assistantProposal.hidden = false;
+      assistantProposal.replaceChildren(el('p', 'assistant-reply', 'Einen Moment …'));
+
+      try {
+        const result = await api('/api/assistant', { method: 'POST', body: { text } });
+        renderAssistantProposal(result.proposal);
+      } catch (error) {
+        assistantProposal.hidden = true;
+        assistantProposal.replaceChildren();
+        toast(error.message, 'error');
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
   // ------------------------------------------------------------- web push
 
   const pushStatus = $('#push-status');

@@ -63,6 +63,8 @@ function buildConfig(env = process.env) {
     ? envBool(env, 'COOKIE_SECURE', false)
     : isProduction || baseUrl.startsWith('https://');
 
+  const assistantProvider = envString(env, 'ASSISTANT_PROVIDER', 'mock').toLowerCase();
+
   return {
     root: ROOT,
     env: nodeEnv,
@@ -82,6 +84,18 @@ function buildConfig(env = process.env) {
     sessionDays: clamp(envInt(env, 'SESSION_DAYS', 365), 1, 365),
     logMagicLink: envBool(env, 'LOG_MAGIC_LINK', !isProduction),
     exposeMagicLink: envBool(env, 'EXPOSE_MAGIC_LINK', !isProduction),
+    assistant: {
+      provider: ['mock', 'openai', 'none'].includes(assistantProvider)
+        ? assistantProvider
+        : 'none',
+      baseUrl: envString(env, 'ASSISTANT_BASE_URL', 'https://opencode.ai/inference/go').replace(
+        /\/+$/,
+        '',
+      ),
+      apiKey: envRaw(env, 'ASSISTANT_API_KEY', ''),
+      model: envString(env, 'ASSISTANT_MODEL', 'gpt-6-luna'),
+      timeoutMs: clamp(envInt(env, 'ASSISTANT_TIMEOUT_MS', 15_000), 1_000, 60_000),
+    },
     vapid: {
       subject: envString(env, 'VAPID_SUBJECT', `mailto:${adminEmail}`),
       publicKey: envString(env, 'VAPID_PUBLIC_KEY', ''),

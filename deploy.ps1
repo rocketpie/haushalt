@@ -218,6 +218,45 @@ $baseUrl = if ($baseUrlValue) { ([string]$baseUrlValue).TrimEnd('/') } else { 'h
 $mailFromValue = Get-Optional $mail 'from'
 $mailFrom = if ($mailFromValue) { [string]$mailFromValue } else { "Haushalt <$smtpUser>" }
 
+$assistant = Get-Optional $config 'assistant'
+$assistantProvider = 'mock'
+$assistantBaseUrl = 'https://opencode.ai/inference/go'
+$assistantApiKey = ''
+$assistantModel = 'gpt-6-luna'
+$assistantTimeout = 15000
+if ($null -ne $assistant) {
+    $assistantProviderValue = Get-Optional $assistant 'provider'
+    if ($assistantProviderValue) {
+        $assistantProvider = ([string]$assistantProviderValue).Trim().ToLowerInvariant()
+    }
+    $assistantBaseUrlValue = Get-Optional $assistant 'baseUrl'
+    if ($assistantBaseUrlValue) {
+        $assistantBaseUrl = ([string]$assistantBaseUrlValue).TrimEnd('/')
+    }
+    $assistantApiKey = [string](Get-Optional $assistant 'apiKey')
+    $assistantModelValue = Get-Optional $assistant 'model'
+    if ($assistantModelValue) {
+        $assistantModel = [string]$assistantModelValue
+    }
+    $assistantTimeoutValue = Get-Optional $assistant 'timeoutMs'
+    if ($null -ne $assistantTimeoutValue) {
+        try {
+            $assistantTimeout = [int]$assistantTimeoutValue
+        } catch {
+            throw "config.assistant.timeoutMs must be a number"
+        }
+        if ($assistantTimeout -lt 1000 -or $assistantTimeout -gt 60000) {
+            throw "config.assistant.timeoutMs is out of range (1000-60000)"
+        }
+    }
+    if (@('mock', 'openai', 'none') -notcontains $assistantProvider) {
+        throw "config.assistant.provider must be 'mock', 'openai' or 'none'"
+    }
+    if ($assistantProvider -eq 'openai' -and -not $assistantApiKey) {
+        throw "config.assistant.apiKey is required when config.assistant.provider is 'openai'"
+    }
+}
+
 if (-not $smtpHost -or -not $smtpUser -or -not $smtpPass) {
     throw "config.mail.host, config.mail.user and config.mail.pass are required"
 }
@@ -232,10 +271,26 @@ $envLines = @(
     ('SMTP_PASS_B64=' + (ConvertTo-EnvLiteral 'SMTP_PASS_B64' $passwordB64)),
     ('MAIL_FROM=' + (ConvertTo-EnvLiteral 'MAIL_FROM' $mailFrom))
 )
+if ($null -ne $assistant) {
+    $envLines += @(
+        ('ASSISTANT_PROVIDER=' + (ConvertTo-EnvLiteral 'ASSISTANT_PROVIDER' $assistantProvider)),
+        ('ASSISTANT_BASE_URL=' + (ConvertTo-EnvLiteral 'ASSISTANT_BASE_URL' $assistantBaseUrl)),
+        ('ASSISTANT_API_KEY=' + (ConvertTo-EnvLiteral 'ASSISTANT_API_KEY' $assistantApiKey)),
+        ('ASSISTANT_MODEL=' + (ConvertTo-EnvLiteral 'ASSISTANT_MODEL' $assistantModel)),
+        ('ASSISTANT_TIMEOUT_MS=' + (ConvertTo-EnvLiteral 'ASSISTANT_TIMEOUT_MS' "$assistantTimeout"))
+    )
+}
 $envContent = ($envLines -join "`n") + "`n"
 foreach ($requiredKey in 'BASE_URL', 'SMTP_HOST', 'SMTP_PORT', 'SMTP_SECURE', 'SMTP_USER', 'SMTP_PASS_B64', 'MAIL_FROM') {
     if ($envContent -notmatch "(?m)^$([regex]::Escape($requiredKey))=") {
         throw "generated environment.env is missing $requiredKey"
+    }
+}
+if ($null -ne $assistant) {
+    foreach ($requiredKey in 'ASSISTANT_PROVIDER', 'ASSISTANT_BASE_URL', 'ASSISTANT_API_KEY', 'ASSISTANT_MODEL', 'ASSISTANT_TIMEOUT_MS') {
+        if ($envContent -notmatch "(?m)^$([regex]::Escape($requiredKey))=") {
+            throw "generated environment.env is missing $requiredKey"
+        }
     }
 }
 

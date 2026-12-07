@@ -44,7 +44,7 @@ function createJar() {
   };
 }
 
-async function setup() {
+async function setup(env = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'haushalt-test-'));
   const config = buildConfig({
     NODE_ENV: 'test',
@@ -53,6 +53,7 @@ async function setup() {
     ADMIN_EMAIL: 'haushalt-admin@co3d.eu',
     HOUSEHOLD_TIMEZONE: 'Europe/Berlin',
     REMINDER_HOUR: '8',
+    ...env,
   });
 
   const store = new Store({ dbPath: config.dbPath, adminEmail: config.adminEmail, logger: silent });
@@ -140,8 +141,8 @@ afterEach(async () => {
   while (setups.length) await setups.pop().close();
 });
 
-async function makeSetup() {
-  const context = await setup();
+async function makeSetup(env) {
+  const context = await setup(env);
   setups.push(context);
   return context;
 }
@@ -775,4 +776,83 @@ test('mutating requests with a foreign origin are rejected', async () => {
     headers: { origin: 'https://evil.example.org' },
   });
   assert.equal(rejected.response.status, 403);
+});
+
+test('assistant proposes breakfast from purchase history and applies it', async () => {
+  const { store, config, client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  for (const [name, times] of [
+    ['Hafermilch', 3],
+    ['Brot', 2],
+    ['Spülmittel', 2],
+    ['Eier', 1],
+  ]) {
+    for (let index = 0; index < times; index += 1) {
+      const { item } = store.addShoppingItem({ name, email: 'haushalt-admin@co3d.eu' });
+      store.setShoppingPurchased({
+        id: item.id,
+        purchased: true,
+        email: 'haushalt-admin@co3d.eu',
+        timezone: config.timezone,
+      });
+    }
+  }
+
+  const proposalResponse = await api.request('/api/assistant', {
+    method: 'POST',
+    body: { text: 'Unser übliches Frühstück' },
+  });
+  assert.equal(proposalResponse.response.status, 200);
+  assert.equal(proposalResponse.data.proposal.provider, 'mock');
+
+  const proposal = proposalResponse.data.proposal;
+  const names = proposal.shopping.map((item) => item.name);
+  assert.ok(names.includes('Hafermilch'));
+  assert.ok(names.includes('Brot'));
+  assert.ok(names.includes('Eier'));
+  assert.ok(!names.includes('Spülmittel'));
+  assert.equal(proposal.shopping[0].source, 'history');
+
+  const applyResponse = await api.request('/api/assistant/apply', {
+    method: 'POST',
+    body: { shopping: proposal.shopping, todos: proposal.todos },
+  });
+  assert.equal(applyResponse.response.status, 200);
+  assert.equal(applyResponse.data.applied.shopping.length, proposal.shopping.length);
+
+  const active = store
+    .listShoppingItems()
+    .filter((item) => item.purchased_at === null)
+    .map((item) => item.name);
+  assert.ok(active.includes('Hafermilch'));
+  assert.ok(active.includes('Brot'));
+  assert.ok(active.includes('Eier'));
+  assert.ok(!active.includes('Spülmittel'));
+});
+
+test('assistant endpoints require authorization', async () => {
+  const { client } = await makeSetup();
+  const response = await client().request('/api/assistant', {
+    method: 'POST',
+    body: { text: 'Frühstück' },
+  });
+  assert.equal(response.response.status, 401);
+});
+
+test('assistant can be disabled and is hidden from the page', async () => {
+  const { client, loginAs } = await makeSetup({ ASSISTANT_PROVIDER: 'none' });
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const response = await api.request('/api/assistant', {
+    method: 'POST',
+    body: { text: 'Frühstück' },
+  });
+  assert.equal(response.response.status, 503);
+
+  const page = await api.request('/einkauf');
+  assert.equal(page.response.status, 200);
+  assert.ok(!page.data.includes('assistant-form'));
 });

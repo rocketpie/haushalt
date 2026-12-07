@@ -11,6 +11,8 @@
   --accent-soft: #e2efe6;
   --amber: #c18128;
   --amber-soft: #fbf0da;
+  --assistant: #52698a;
+  --assistant-soft: #e8edf5;
   --danger: #a94139;
   --danger-soft: #fbe9e6;
   --shadow: 0 20px 50px rgba(42, 52, 45, 0.08), 0 2px 8px rgba(42, 52, 45, 0.04);
@@ -1099,6 +1101,89 @@ input[type="checkbox"] {
 .card-icon--amber {
   background: var(--amber-soft);
   color: var(--amber);
+}
+
+.card-icon--assistant {
+  background: var(--assistant-soft);
+  color: var(--assistant);
+}
+
+/* -------------------------------------------------------------- assistant */
+
+.assistant-card {
+  margin-bottom: 18px;
+}
+
+.assistant-badge {
+  flex: none;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 0.66rem;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.assistant-proposal {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.assistant-reply {
+  margin: 0 0 10px;
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.proposal-list {
+  display: grid;
+}
+
+.proposal-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 2px;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.proposal-item:last-child {
+  border-bottom: none;
+}
+
+.proposal-item input[type="checkbox"] {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.proposal-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.proposal-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
+.proposal-meta--new {
+  color: var(--amber);
+  font-weight: 650;
+}
+
+.assistant-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
 }
 
 .card-title {
