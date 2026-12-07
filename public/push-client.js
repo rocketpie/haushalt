@@ -1,7 +1,8 @@
 'use strict';
 
-// Shared browser detection for Web Push. Used by app.js (dashboard card) and
-// notifications.js (troubleshooting page) so both agree on what the device can
+// Shared browser detection for Web Push. Used by app.js (service worker
+// registration) and notifications.js (troubleshooting page) so both agree on
+// what the device can
 // actually do. Feature detection first; the user agent is only used to decide
 // which instructions to show.
 //

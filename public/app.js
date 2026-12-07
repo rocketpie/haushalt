@@ -9,8 +9,8 @@
     todos: null,
   };
 
-  const hasShopping = Boolean($('#shopping-form'));
-  const hasTodos = Boolean($('#todo-form'));
+  const hasShopping = Boolean($('#einkauf'));
+  const hasTodos = Boolean($('#todos'));
 
   const toastEl = $('#toast');
   let toastTimer = null;
@@ -362,58 +362,7 @@
     await Promise.all(jobs);
   }
 
-  // ------------------------------------------------------------------ forms
-
-  const shoppingForm = $('#shopping-form');
-  const shoppingInput = $('#shopping-name');
-  if (shoppingForm) {
-    shoppingForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const name = shoppingInput.value.trim();
-      if (!name) return;
-      const button = shoppingForm.querySelector('button[type="submit"]');
-      button.disabled = true;
-      try {
-        const result = await api('/api/shopping', { method: 'POST', body: { name } });
-        shoppingInput.value = '';
-        await loadShopping();
-        shoppingInput.focus();
-        toast(result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.', 'success');
-      } catch (error) {
-        toast(error.message, 'error');
-      } finally {
-        button.disabled = false;
-      }
-    });
-  }
-
-  const todoForm = $('#todo-form');
-  const todoTitle = $('#todo-title');
-  const todoDue = $('#todo-due');
-  if (todoForm) {
-    todoForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const title = todoTitle.value.trim();
-      if (!title) return;
-      const button = todoForm.querySelector('button[type="submit"]');
-      button.disabled = true;
-      try {
-        await api('/api/todos', {
-          method: 'POST',
-          body: { title, due_date: todoDue.value || null },
-        });
-        todoTitle.value = '';
-        todoDue.value = '';
-        await loadTodos();
-        todoTitle.focus();
-        toast('To-do hinzugefügt.', 'success');
-      } catch (error) {
-        toast(error.message, 'error');
-      } finally {
-        button.disabled = false;
-      }
-    });
-  }
+  // ---------------------------------------------------------------- actions
 
   $('#clear-shopping')?.addEventListener('click', async () => {
     if (!window.confirm('Erledigte Artikel von der Liste entfernen? Der Kaufverlauf bleibt erhalten.')) {
@@ -439,11 +388,20 @@
     }
   });
 
-  // -------------------------------------------------------------- assistant
+  // --------------------------------------------------------------- composer
 
-  const assistantForm = $('#assistant-form');
-  const assistantText = $('#assistant-text');
+  const composerForm = $('#composer-form');
+  const composerText = $('#composer-text');
+  const composerAsk = $('#composer-ask');
+  const composerAdd = $('#composer-add');
   const assistantProposal = $('#assistant-proposal');
+  const composerKind = composerForm?.dataset.kind || 'shopping';
+
+  function setComposerBusy(busy) {
+    for (const button of [composerAsk, composerAdd]) {
+      if (button) button.disabled = busy;
+    }
+  }
 
   function renderAssistantProposal(proposal) {
     if (!assistantProposal) return;
@@ -531,9 +489,9 @@
           );
           assistantProposal.hidden = true;
           assistantProposal.replaceChildren();
-          if (assistantText) {
-            assistantText.value = '';
-            assistantText.focus();
+          if (composerText) {
+            composerText.value = '';
+            composerText.focus();
           }
         } catch (error) {
           apply.disabled = false;
@@ -553,255 +511,63 @@
     assistantProposal.append(actions);
   }
 
-  if (assistantForm) {
-    assistantForm.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const text = assistantText.value.trim();
-      if (!text) return;
+  async function askAssistant() {
+    const text = composerText?.value.trim() || '';
+    if (!text || !assistantProposal) return;
 
-      const button = assistantForm.querySelector('button[type="submit"]');
-      button.disabled = true;
-      assistantProposal.hidden = false;
-      assistantProposal.replaceChildren(el('p', 'assistant-reply', 'Einen Moment …'));
-
-      try {
-        const result = await api('/api/assistant', { method: 'POST', body: { text } });
-        renderAssistantProposal(result.proposal);
-      } catch (error) {
-        assistantProposal.hidden = true;
-        assistantProposal.replaceChildren();
-        toast(error.message, 'error');
-      } finally {
-        button.disabled = false;
-      }
-    });
-  }
-
-  // ------------------------------------------------------------- web push
-
-  const pushStatus = $('#push-status');
-  const pushEnable = $('#push-enable');
-  const pushTest = $('#push-test');
-  const pushModal = $('#push-modal');
-  const pushEnv = window.HaushaltPush
-    ? window.HaushaltPush.detect()
-    : { ios: false, standalone: true, supported: false };
-  const isIOS = pushEnv.ios;
-  const isStandalone = pushEnv.standalone;
-
-  let swRegistration = null;
-  let pushInitialised = false;
-
-  function pushSupported() {
-    return pushEnv.supported;
-  }
-
-  function setPushUi(message, tone = 'normal', { enable = false, test = false } = {}) {
-    if (pushStatus) pushStatus.textContent = message;
-    const card = $('#push-card');
-    if (card) {
-      card.classList.remove('push-card--active', 'push-card--warn');
-      if (tone === 'active') card.classList.add('push-card--active');
-      if (tone === 'warn') card.classList.add('push-card--warn');
-    }
-    if (pushEnable) pushEnable.hidden = !enable;
-    if (pushTest) pushTest.hidden = !test;
-  }
-
-  async function getRegistration() {
-    if (!swRegistration) {
-      swRegistration = await window.HaushaltPush.register();
-    }
-    return swRegistration;
-  }
-
-  async function saveSubscription(subscription) {
-    await api('/api/push/subscribe', {
-      method: 'POST',
-      body: { subscription: subscription.toJSON() },
-    });
-  }
-
-  async function refreshPushUi() {
-    const env = window.HaushaltPush.detect();
-    const state = window.HaushaltPush.guideState(env);
-
-    if (state === 'ios-wrong-browser') {
-      setPushUi(
-        'Auf dem iPhone geht Push nur in Safari (als Web-App). Firefox, Opera, Chrome und Edge können es dort nicht. Details unter „Hilfe“.',
-        'warn',
-      );
-      return;
-    }
-
-    if (state === 'ios-add-to-home') {
-      setPushUi(
-        'Füge Haushalt über „Teilen → Zum Home-Bildschirm“ hinzu und öffne es über das neue Icon. Danach kannst du Benachrichtigungen aktivieren.',
-        'warn',
-      );
-      return;
-    }
-
-    if (state === 'ios-too-old') {
-      setPushUi('Benachrichtigungen brauchen iOS 16.4 oder neuer.', 'warn');
-      return;
-    }
-
-    if (state === 'insecure') {
-      setPushUi('Benachrichtigungen brauchen eine HTTPS-Verbindung.', 'warn');
-      return;
-    }
-
-    if (state === 'unsupported') {
-      setPushUi(
-        'Dieser Browser kann keine Push-Benachrichtigungen empfangen. Details unter „Hilfe“.',
-        'normal',
-      );
-      return;
-    }
-
-    if (state === 'blocked') {
-      setPushUi(
-        env.ios
-          ? 'Benachrichtigungen sind in den iOS-Einstellungen blockiert. Details unter „Hilfe“.'
-          : 'Benachrichtigungen sind im Browser blockiert. Erlaube sie in den Website-Einstellungen.',
-        'warn',
-      );
-      return;
-    }
-
-    const registration = await getRegistration();
-    const subscription = await registration.pushManager.getSubscription();
-
-    if (subscription) {
-      setPushUi('Aktiv. Du bekommst eine Erinnerung, wenn ein To-do fällig ist.', 'active', {
-        test: true,
-      });
-      try {
-        await saveSubscription(subscription);
-      } catch {
-        // The subscription still works locally; the next request can retry.
-      }
-      return;
-    }
-
-    if (env.permission === 'granted') {
-      setPushUi('Erlaubt, aber noch nicht abonniert. Schließe die Aktivierung ab.', 'warn', {
-        enable: true,
-      });
-      return;
-    }
-
-    setPushUi(
-      'Noch nicht aktiviert. Erlaube Benachrichtigungen, damit Erinnerungen ankommen.',
-      'normal',
-      { enable: true },
-    );
-  }
-
-  async function enablePush() {
-    if (!pushSupported()) {
-      toast('Dieser Browser unterstützt keine Push-Benachrichtigungen.', 'error');
-      return;
-    }
-    hidePushModal();
+    setComposerBusy(true);
+    assistantProposal.hidden = false;
+    assistantProposal.replaceChildren(el('p', 'assistant-reply', 'Einen Moment …'));
 
     try {
-      let permission = Notification.permission;
-      if (permission === 'default') {
-        permission = await Notification.requestPermission();
-      }
-      if (permission !== 'granted') {
-        setPushUi(
-          'Benachrichtigungen wurden nicht erlaubt. Du kannst sie später in den Browser-Einstellungen aktivieren.',
-          'warn',
-        );
-        localStorage.setItem('haushalt.pushPromptDismissed', String(Date.now()));
-        toast('Benachrichtigungen nicht aktiviert.', 'info');
-        return;
-      }
-
-      const config = await api('/api/push/config');
-      const registration = await getRegistration();
-      let subscription = await registration.pushManager.getSubscription();
-      if (!subscription) {
-        subscription = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: window.HaushaltPush.urlBase64ToUint8Array(config.publicKey),
-        });
-      }
-      await saveSubscription(subscription);
-      await refreshPushUi();
-      toast('Benachrichtigungen aktiviert.', 'success');
+      const result = await api('/api/assistant', { method: 'POST', body: { text } });
+      renderAssistantProposal(result.proposal);
     } catch (error) {
-      toast(error.message || 'Benachrichtigungen konnten nicht aktiviert werden.', 'error');
+      assistantProposal.hidden = true;
+      assistantProposal.replaceChildren();
+      toast(error.message, 'error');
+    } finally {
+      setComposerBusy(false);
     }
   }
 
-  function showPushModal() {
-    if (!pushModal || !pushSupported() || Notification.permission !== 'default') return;
-    if (isIOS && !isStandalone) return;
-    pushModal.hidden = false;
-    document.body.classList.add('modal-open');
-    $('#push-modal-enable')?.focus();
-  }
+  async function addDirect() {
+    const text = composerText?.value.trim() || '';
+    if (!text) return;
 
-  function hidePushModal() {
-    if (!pushModal) return;
-    pushModal.hidden = true;
-    document.body.classList.remove('modal-open');
-  }
-
-  pushEnable?.addEventListener('click', enablePush);
-  $('#push-modal-enable')?.addEventListener('click', enablePush);
-  $('#push-modal-later')?.addEventListener('click', () => {
-    localStorage.setItem('haushalt.pushPromptDismissed', String(Date.now()));
-    hidePushModal();
-  });
-  pushModal?.addEventListener('click', (event) => {
-    if (event.target === pushModal) {
-      localStorage.setItem('haushalt.pushPromptDismissed', String(Date.now()));
-      hidePushModal();
+    if (assistantProposal) {
+      assistantProposal.hidden = true;
+      assistantProposal.replaceChildren();
     }
-  });
-  document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && pushModal && !pushModal.hidden) hidePushModal();
-  });
 
-  pushTest?.addEventListener('click', async () => {
-    pushTest.disabled = true;
+    setComposerBusy(true);
     try {
-      await api('/api/push/test', { method: 'POST' });
-      toast('Testbenachrichtigung gesendet.', 'success');
+      if (composerKind === 'todos') {
+        await api('/api/todos', { method: 'POST', body: { title: text } });
+        toast('To-do hinzugefügt.', 'success');
+      } else {
+        const result = await api('/api/shopping', { method: 'POST', body: { name: text } });
+        toast(
+          result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.',
+          'success',
+        );
+      }
+      composerText.value = '';
+      await loadAll();
+      composerText.focus();
     } catch (error) {
       toast(error.message, 'error');
     } finally {
-      pushTest.disabled = false;
+      setComposerBusy(false);
     }
-  });
+  }
 
-  async function initPush() {
-    if (pushInitialised) return;
-    pushInitialised = true;
-    try {
-      await refreshPushUi();
-    } catch (error) {
-      setPushUi('Benachrichtigungen konnten nicht geprüft werden.', 'warn');
-      console.warn(error);
-      return;
-    }
-
-    if (
-      pushSupported() &&
-      !isIOS &&
-      Notification.permission === 'default' &&
-      !(isIOS && !isStandalone)
-    ) {
-      const dismissed = Number(localStorage.getItem('haushalt.pushPromptDismissed') || 0);
-      if (Date.now() - dismissed > 7 * 86_400_000) {
-        setTimeout(showPushModal, 1400);
-      }
-    }
+  if (composerForm) {
+    composerForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      addDirect();
+    });
+    composerAsk?.addEventListener('click', askAssistant);
   }
 
   // ------------------------------------------------------------------ start
@@ -812,13 +578,17 @@
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.hash}`);
   }
 
+  // Register the service worker for offline/PWA support. Notification
+  // permission is handled on the dedicated /benachrichtigungen page.
+  if (window.HaushaltPush) {
+    window.HaushaltPush.register().catch(() => {});
+  }
+
   loadAll().catch((error) => toast(error.message, 'error'));
-  initPush();
 
   // Keep the shared list reasonably fresh without interrupting an active form.
   setInterval(() => {
     if (document.hidden) return;
-    if (pushModal && !pushModal.hidden) return;
     const active = document.activeElement;
     if (active && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(active.tagName)) return;
     if (document.querySelector('.date-editor:not([hidden])')) return;

@@ -1,6 +1,15 @@
 'use strict';
 
-const { localHour, formatGermanDate } = require('./util');
+const { formatGermanDate } = require('./util');
+
+// Bump this whenever static assets change. The versioned URL bypasses an old
+// service-worker cache even before the new worker has taken over.
+const ASSET_VERSION = '2026-12-07-2';
+
+function assetUrl(src) {
+  const separator = src.includes('?') ? '&' : '?';
+  return `${src}${separator}v=${ASSET_VERSION}`;
+}
 
 function escapeHtml(value) {
   return String(value ?? '')
@@ -15,18 +24,19 @@ const icons = {
   logo: `<svg viewBox="0 0 32 32" aria-hidden="true" fill="none"><path d="M4.8 14.7 16 4.8l11.2 9.9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.6 13.2V27h16.8V13.2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.8 27v-6.4h6.4V27" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   cart: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M3 4h2l2.3 10.5h10.9L20.5 7H6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9" cy="19" r="1.3" fill="currentColor"/><circle cx="17.5" cy="19" r="1.3" fill="currentColor"/></svg>`,
   list: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M9 6h11M9 12h11M9 18h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m3.5 6 1.3 1.3L7 5.1M3.5 12l1.3 1.3L7 11.1M3.5 18l1.3 1.3L7 17.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  checks: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="8" width="7.2" height="7.2" rx="1.6" stroke="currentColor" stroke-width="1.8"/><path d="m4.8 11.4 1.5 1.5 2.3-2.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><rect x="13.8" y="8" width="7.2" height="7.2" rx="1.6" stroke="currentColor" stroke-width="1.8"/></svg>`,
   bell: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.2 7-2.2 7h16.4S18 15 18 9Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 20h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   calendar: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 3v4M16 3v4M3 10h18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   users: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="9" cy="8" r="3.2" stroke="currentColor" stroke-width="1.8"/><path d="M3 20c0-3.2 2.7-5.5 6-5.5s6 2.3 6 5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M15.5 5.3a3.2 3.2 0 0 1 0 5.9M17 14.8c2.4.5 4 2.4 4 5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   shield: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M12 3 5 6v5.5c0 4.4 2.9 7.8 7 9.5 4.1-1.7 7-5.1 7-9.5V6l-7-3Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m9 12 2 2 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   mail: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="18" height="14" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="m4 7 8 6 8-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-  plus: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
+  plus: `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
   trash: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   lock: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="4.5" y="10" width="15" height="10.5" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   clock: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3.2 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   device: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="13" height="10" rx="1.8" stroke="currentColor" stroke-width="1.8"/><path d="M7 19h6M10 15v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><rect x="17" y="9" width="4" height="9" rx="1.2" stroke="currentColor" stroke-width="1.6"/></svg>`,
   settings: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="12" cy="12" r="3.1" stroke="currentColor" stroke-width="1.8"/><path d="M12 3.5v2.2M12 18.3v2.2M4.6 7.8l1.9 1.1M17.5 15.1l1.9 1.1M4.6 16.2l1.9-1.1M17.5 8.9l1.9-1.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
-  sparkles: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m18.5 15 .6 1.9 1.9.6-1.9.6-.6 1.9-.6-1.9-1.9-.6 1.9-.6.6-1.9Z" fill="currentColor"/></svg>`,
+  sparkles: `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m18.5 15 .6 1.9 1.9.6-1.9.6-.6 1.9-.6-1.9-1.9-.6 1.9-.6.6-1.9Z" fill="currentColor"/></svg>`,
 };
 
 function brand() {
@@ -38,15 +48,21 @@ function simpleHeader() {
 }
 
 function appHeader(auth, active) {
-  const navLink = (href, label, key) =>
-    `<a href="${href}" class="nav-link${active === key ? ' is-active' : ''}"${active === key ? ' aria-current="page"' : ''}>${label}</a>`;
+  const navLink = (href, label, key, icon = '', iconOnly = false) =>
+    `<a href="${href}" class="nav-link${active === key ? ' is-active' : ''}${
+      iconOnly ? ' nav-link--icon' : ''
+    }"${active === key ? ' aria-current="page"' : ''}${
+      iconOnly ? ` aria-label="${label}" title="${label}"` : ''
+    }>${icon ? `<span class="nav-icon">${icon}</span>` : ''}${
+      iconOnly ? '' : `<span>${label}</span>`
+    }</a>`;
   return `
     <header class="site-header">
       <div class="header-inner">
         ${brand()}
         <nav class="main-nav" aria-label="Hauptnavigation">
-          ${navLink('/einkauf', 'Einkauf', 'shopping')}
-          ${navLink('/todos', 'To-dos', 'todos')}
+          ${navLink('/einkauf', 'Einkauf', 'shopping', icons.cart, true)}
+          ${navLink('/todos', 'To-dos', 'todos', icons.checks, true)}
           ${navLink('/benachrichtigungen', 'Mitteilungen', 'notifications')}
           ${navLink('/einstellungen', 'Einstellungen', 'settings')}
           ${auth.isAdmin ? navLink('/admin/users', 'Benutzer', 'users') : ''}
@@ -65,7 +81,7 @@ function appHeader(auth, active) {
 function layout({ title = 'Haushalt', bodyClass = '', auth = null, active = '', content, scripts = [] }) {
   const isAuthed = Boolean(auth && auth.status === 'authorized');
   const scriptTags = scripts
-    .map((src) => `<script src="${escapeHtml(src)}" defer></script>`)
+    .map((src) => `<script src="${escapeHtml(assetUrl(src))}" defer></script>`)
     .join('');
   return `<!doctype html>
 <html lang="de">
@@ -80,7 +96,7 @@ function layout({ title = 'Haushalt', bodyClass = '', auth = null, active = '', 
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Haushalt">
-  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="${escapeHtml(assetUrl('/styles.css'))}">
   ${scriptTags}
 </head>
 <body class="${escapeHtml(bodyClass)}"
@@ -160,25 +176,10 @@ function renderLogin({ auth = null, pendingEmail = '', ttlMinutes = 15 }) {
   });
 }
 
-function shoppingCard() {
+function shoppingSection() {
   return `
-    <section class="card list-card" id="einkauf" aria-labelledby="shopping-title">
-      <div class="card-head">
-        <span class="card-icon card-icon--green">${icons.cart}</span>
-        <div class="card-title">
-          <h2 id="shopping-title">Einkaufsliste</h2>
-          <p>Alles, was mit muss.</p>
-        </div>
-        <span class="count-badge" id="shopping-count" aria-label="Offene Artikel">–</span>
-      </div>
-
-      <form id="shopping-form" class="add-form" autocomplete="off">
-        <label class="sr-only" for="shopping-name">Artikel hinzufügen</label>
-        <input id="shopping-name" name="name" list="shopping-suggestions"
-               placeholder="z. B. Hafermilch" maxlength="200" required>
-        <datalist id="shopping-suggestions"></datalist>
-        <button type="submit" class="btn btn-primary btn-add">${icons.plus}<span>Hinzufügen</span></button>
-      </form>
+    <section class="list-section" id="einkauf" aria-label="Einkaufsliste">
+      <datalist id="shopping-suggestions"></datalist>
 
       <div id="shopping-active" class="item-list" aria-live="polite"></div>
       <p id="shopping-empty" class="empty-state" hidden>Die Liste ist leer. Was fehlt?</p>
@@ -198,29 +199,9 @@ function shoppingCard() {
     </section>`;
 }
 
-function todoCard() {
+function todoSection() {
   return `
-    <section class="card list-card" id="todos" aria-labelledby="todos-title">
-      <div class="card-head">
-        <span class="card-icon card-icon--amber">${icons.list}</span>
-        <div class="card-title">
-          <h2 id="todos-title">To-dos</h2>
-          <p>Was wann dran ist.</p>
-        </div>
-        <span class="count-badge" id="todo-count" aria-label="Offene To-dos">–</span>
-      </div>
-
-      <form id="todo-form" class="add-form add-form--todo" autocomplete="off">
-        <label class="sr-only" for="todo-title">To-do hinzufügen</label>
-        <input id="todo-title" name="title" placeholder="z. B. Regal aufhängen" maxlength="300" required>
-        <label class="date-field">
-          <span class="sr-only">Fällig am</span>
-          <input type="date" id="todo-due" name="due_date">
-        </label>
-        <button type="submit" class="btn btn-primary btn-add">${icons.plus}<span>Hinzufügen</span></button>
-      </form>
-      <p class="form-hint form-hint--todo">Das Datum ist optional. Am Fälligkeitstag gibt es eine Erinnerung.</p>
-
+    <section class="list-section" id="todos" aria-label="To-dos">
       <div id="todo-active" class="item-list" aria-live="polite"></div>
       <p id="todo-empty" class="empty-state" hidden>Nichts offen. Sehr gut.</p>
 
@@ -234,81 +215,50 @@ function todoCard() {
     </section>`;
 }
 
-function pushCard() {
-  return `
-    <section class="push-card" id="push-card" aria-labelledby="push-title">
-      <span class="push-icon" id="push-icon">${icons.bell}</span>
-      <div class="push-copy">
-        <strong id="push-title">Erinnerungen</strong>
-        <p id="push-status">Benachrichtigungen werden geprüft …</p>
-      </div>
-      <div class="push-actions">
-        <button type="button" class="btn btn-secondary btn-small" id="push-enable" hidden>Benachrichtigungen aktivieren</button>
-        <button type="button" class="btn btn-ghost btn-small" id="push-test" hidden>Test senden</button>
-        <a class="btn btn-ghost btn-small" href="/benachrichtigungen">Hilfe</a>
-      </div>
-    </section>`;
-}
-
-function assistantCard(assistant) {
-  if (!assistant?.enabled) return '';
-  const badge =
-    assistant.provider === 'mock'
-      ? '<span class="assistant-badge" title="Lokaler Demo-Modus ohne Netzwerk">Demo</span>'
-      : '';
+function composer(assistant, shopping) {
+  const enabled = Boolean(assistant?.enabled);
+  const demo = enabled && assistant.provider === 'mock';
+  const kind = shopping ? 'shopping' : 'todos';
+  const noun = shopping ? 'Artikel' : 'To-do';
+  const placeholder = enabled
+    ? `${noun} hinzufügen oder Assistent fragen …`
+    : `${noun} hinzufügen …`;
 
   return `
-    <section class="card assistant-card" id="assistant" aria-labelledby="assistant-title">
-      <div class="card-head">
-        <span class="card-icon card-icon--assistant">${icons.sparkles}</span>
-        <div class="card-title">
-          <h2 id="assistant-title">Assistent</h2>
-          <p>Sag einfach, was du brauchst.</p>
-        </div>
-        ${badge}
-      </div>
-
-      <form id="assistant-form" class="add-form" autocomplete="off">
-        <label class="sr-only" for="assistant-text">Was möchtest du hinzufügen?</label>
-        <input id="assistant-text" name="text" type="text" maxlength="500" required
-               placeholder="z. B. Unser übliches Frühstück">
-        <button type="submit" class="btn btn-primary btn-add">${icons.sparkles}<span>Fragen</span></button>
+    <section class="composer" id="composer" aria-label="Neuer Eintrag">
+      ${enabled ? '<div id="assistant-proposal" class="composer-proposal" aria-live="polite" hidden></div>' : ''}
+      <form id="composer-form" class="composer-form" data-kind="${kind}" autocomplete="off">
+        ${
+          enabled
+            ? `<button type="button" class="composer-icon" id="composer-ask" aria-label="Assistent fragen" title="${demo ? 'Assistent (Demo)' : 'Assistent'}">${icons.sparkles}</button>`
+            : ''
+        }
+        <label class="sr-only" for="composer-text">${noun} hinzufügen${
+          enabled ? ' oder Assistent fragen' : ''
+        }</label>
+        <input id="composer-text" name="text" type="text" maxlength="500"
+               ${shopping ? 'list="shopping-suggestions"' : ''} required
+               placeholder="${placeholder}">
+        <button type="submit" class="composer-send" id="composer-add" aria-label="${noun} hinzufügen" title="${noun} hinzufügen">${icons.plus}</button>
       </form>
-      <p class="form-hint">Auch: „Morgen Müll rausbringen“ oder „Milch und Eier“.</p>
-
-      <div id="assistant-proposal" class="assistant-proposal" aria-live="polite" hidden></div>
     </section>`;
 }
 
-function renderApp({ auth, timezone, view = 'shopping', assistant = null }) {
+function renderApp({ auth, view = 'shopping', assistant = null }) {
   const shopping = view !== 'todos';
-  const hour = localHour(timezone);
-  const greeting = hour < 11 ? 'Guten Morgen' : hour < 18 ? 'Guten Tag' : 'Guten Abend';
-  const dateText = new Intl.DateTimeFormat('de-DE', {
-    timeZone: timezone,
-    weekday: 'long',
-    day: 'numeric',
-    month: 'long',
-  }).format(new Date());
+  const title = shopping ? 'Einkaufsliste' : 'To-dos';
+  const countId = shopping ? 'shopping-count' : 'todo-count';
+  const countLabel = shopping ? 'Offene Artikel' : 'Offene To-dos';
 
   const content = `
-    <main class="container app-main">
-      <section class="page-intro">
-        <div>
-          <p class="eyebrow">${escapeHtml(dateText)}</p>
-          <h1>${shopping ? 'Einkaufsliste' : 'To-dos'}</h1>
-          <p class="muted">${greeting}. ${
-            shopping ? 'Was fehlt im Haushalt?' : 'Was steht als Nächstes an?'
-          }</p>
-        </div>
-      </section>
-
-      ${assistantCard(assistant)}
-
-      ${pushCard()}
+    <main class="container app-main app-main--list app-main--composer">
+      <header class="page-title">
+        <h1>${title}</h1>
+        <span class="count-badge" id="${countId}" aria-label="${countLabel}">–</span>
+      </header>
 
       <div class="list-page">
-        ${shopping ? shoppingCard() : todoCard()}
+        ${shopping ? shoppingSection() : todoSection()}
       </div>
 
       <footer class="app-footer">
@@ -317,18 +267,7 @@ function renderApp({ auth, timezone, view = 'shopping', assistant = null }) {
       </footer>
     </main>
 
-    <div class="modal-backdrop" id="push-modal" hidden>
-      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="push-modal-title">
-        <span class="modal-icon">${icons.bell}</span>
-        <h2 id="push-modal-title">Benachrichtigungen aktivieren?</h2>
-        <p>Darf <strong>haushalt.co3d.eu</strong> dir eine Erinnerung schicken, wenn ein To-do fällig ist?</p>
-        <p class="modal-note">Du kannst das jederzeit in den Browser-Einstellungen wieder ändern.</p>
-        <div class="modal-actions">
-          <button type="button" class="btn btn-ghost" id="push-modal-later">Später</button>
-          <button type="button" class="btn btn-primary" id="push-modal-enable">Erlauben</button>
-        </div>
-      </div>
-    </div>`;
+    ${composer(assistant, shopping)}`;
 
   return layout({
     title: shopping ? 'Einkauf · Haushalt' : 'To-dos · Haushalt',

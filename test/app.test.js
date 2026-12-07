@@ -346,19 +346,21 @@ test('shopping and todos live on separate pages', async () => {
 
   const shopping = await api.request('/einkauf');
   assert.equal(shopping.response.status, 200);
-  assert.match(shopping.data, /id="shopping-form"/);
-  assert.doesNotMatch(shopping.data, /id="todo-form"/);
+  assert.match(shopping.data, /id="einkauf"/);
+  assert.doesNotMatch(shopping.data, /id="todos"/);
+  assert.match(shopping.data, /data-kind="shopping"/);
   assert.match(shopping.data, /href="\/todos"/);
 
   const todos = await api.request('/todos');
   assert.equal(todos.response.status, 200);
-  assert.match(todos.data, /id="todo-form"/);
-  assert.doesNotMatch(todos.data, /id="shopping-form"/);
+  assert.match(todos.data, /id="todos"/);
+  assert.doesNotMatch(todos.data, /id="einkauf"/);
+  assert.match(todos.data, /data-kind="todos"/);
 
   const home = await api.request('/');
   assert.equal(home.response.status, 200);
-  assert.match(home.data, /id="shopping-form"/);
-  assert.doesNotMatch(home.data, /id="todo-form"/);
+  assert.match(home.data, /id="einkauf"/);
+  assert.doesNotMatch(home.data, /id="todos"/);
 
   const anonymous = client();
   const redirect = await anonymous.request('/todos');
@@ -841,7 +843,7 @@ test('assistant endpoints require authorization', async () => {
   assert.equal(response.response.status, 401);
 });
 
-test('assistant can be disabled and is hidden from the page', async () => {
+test('assistant can be disabled while the add composer remains', async () => {
   const { client, loginAs } = await makeSetup({ ASSISTANT_PROVIDER: 'none' });
   const api = client();
   await loginAs(api, 'haushalt-admin@co3d.eu');
@@ -854,5 +856,8 @@ test('assistant can be disabled and is hidden from the page', async () => {
 
   const page = await api.request('/einkauf');
   assert.equal(page.response.status, 200);
-  assert.ok(!page.data.includes('assistant-form'));
+  assert.ok(page.data.includes('composer-form'));
+  assert.ok(page.data.includes('composer-add'));
+  assert.ok(!page.data.includes('composer-ask'));
+  assert.ok(!page.data.includes('assistant-proposal'));
 });

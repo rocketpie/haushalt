@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'haushalt-static-v4';
+const CACHE_NAME = 'haushalt-static-v8';
 const STATIC_ASSETS = [
   '/styles.css',
   '/push-client.js',
@@ -48,26 +48,27 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
 
   if (['style', 'script', 'image', 'manifest'].includes(request.destination)) {
+    // Network-first: a deploy must not leave an old app.js or styles.css in
+    // control. Fall back to the cache when offline.
     event.respondWith(
-      caches.match(request).then((cached) => {
-        const network = fetch(request)
-          .then((response) => {
-            if (response.ok) {
-              const copy = response.clone();
-              caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-            }
-            return response;
-          })
-          .catch(
-            () =>
+      fetch(request)
+        .then((response) => {
+          if (response.ok) {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() =>
+          caches.match(request).then(
+            (cached) =>
               cached ||
               new Response('Offline', {
                 status: 503,
                 headers: { 'Content-Type': 'text/plain; charset=utf-8' },
               }),
-          );
-        return cached || network;
-      }),
+          ),
+        ),
     );
   }
 });

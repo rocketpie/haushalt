@@ -282,7 +282,6 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       res.send(
         renderApp({
           auth: req.auth,
-          timezone: config.timezone,
           view,
           assistant: assistantInfo,
         }),
@@ -295,7 +294,6 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       return res.send(
         renderApp({
           auth: req.auth,
-          timezone: config.timezone,
           view: 'shopping',
           assistant: assistantInfo,
         }),
