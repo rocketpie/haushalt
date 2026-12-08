@@ -6,14 +6,17 @@ A small, self-hosted household secretary App
 
 - Items und Sortierhilfen sind frei sortierbar.
 - Einkaufs-Historie
+- Autocomplete aus der Historie.
 
 ## TODOs
 
 - Fälligkeitsdatum und Reminder via Push-Nachricht.
+- Sortierbar.
 
 ## Assistant
 
 - Kann Einkaufs-Historie berücksichtigen
+- Kennt Name und eigene Einstellungen.
 - Intelligente 'Einkauf vorbereiten' Funktion
 - Unbeabsichtigte Änderungen des Assistant können einfach rückgängig gemacht werden.
 

@@ -1,85 +1,102 @@
-
 # Anzeige
-- mache aus der Seite 'Mitteilungen' einen bereich in die Einstellungen.
-- Abmelden in die Einstellungen verschieben. 
-- 'Eure daten liegen in einer SQLite-Datei' -> nur unten auf der Einstellungen seite anzeigen.
-- einstellungen immer ganz rechts oben (da, wo jetzt abmelden steht) -> Zahnrad statt text. 
 
-- layout / iphone rendering test möglichkeit für coding agent?
-
-- seitenposition fixieren. 
-  ich kann die ganze website über den bildschirmbereich hinaus verschieben. 
-  immer nur while dragging, aber irritierend dennoch. 
-  kann man die seite auf dem bildschirm fixieren?
-
-- todo-symbol: checkboxen untereinander.
-
+- Einstellungen bekommen ein Zahnrad oben rechts, dort wo heute „Abmelden“
+  steht. Das ist der einzige Ort für Konto-Aktionen.
+- „Mitteilungen“ wird ein Abschnitt in den Einstellungen; der eigene
+  Navigationseintrag entfällt.
+- „Abmelden“ wandert ans Ende der Einstellungen.
+- Der Hinweis „Eure Daten liegen in einer SQLite-Datei“ erscheint nur ganz unten
+  auf der Einstellungsseite.
+- Navigation danach: Einkauf, To-dos, Einkäufe (Buch), Änderungen
+  (linksdrehender Pfeil), Admin. Zahnrad separat oben rechts.
+- Seitenposition fixieren: Die Seite lässt sich über den Bildschirmbereich
+  hinaus ziehen (v. a. iOS Rubber-Band). CSS-Thema (`overscroll-behavior`,
+  `touch-action`, Layout ohne Body-Scroll), kein Datenbezug.
+- To-do-Symbol in der Navigation: Checkboxen untereinander statt nebeneinander.
+- Layout-/iPhone-Rendering für den Coding-Agent prüfbar machen: erst sinnvoll,
+  wenn Playwright mit Device-Emulation dazukommt; bis dahin nicht einplanen.
 
 # Funktionen
 
-- einstellungen: Name
-- für die Assistant anfragen, inkludiere immer kontext für das LLM:
-  name, meine erinnerungszeit
+## Einstellungen
 
-- die Listen sollten vom Nutzer sortierbar sein.
+- Name des Nutzers.
+- Assistant-Anfragen bekommen immer Kontext: Name und eigene Erinnerungszeit.
 
-- den bestätigungsprozess für KI-aufrufe würde ich vereinfachen, und ein 'undo' ermöglichen.
-  die KI-Änderung kann dann einfach direkt übernommen werden. 
-  
-  Stimmt etwas nicht? dann navigiere ich in der Menüleiste zur neuen undo seite (links drehender pfeil symbol)
-  und sehe die letzten Änderungen, Nutzer, ob es KI war, und eine Möglichkeit zur Wiederherstellung.
-  
-  um es nicht zu detailliert zu machen, sollten alle einzelnen änderungen eines nutzers sinnvoll Zusammengefasst werden.
-  also z.B.: ich füge 'Äpfel' hinzu, sortiere 'Brot' weiter nach oben, und füge 'Bananen' hinzu.
-  in der History: Lars: + Äpfel, Bananen; Sortierung angepasst.
+## Einkaufsliste
 
-  Änderungen können nanürlich nur in umgekehrter Reihenfolge rückgängig gemacht werden.
+- Autocomplete aus der Kaufhistorie (häufigste und zuletzt gekaufte Namen).
+  Schützt vor Schreibvarianten, die sonst die Prognose verwässern.
+- Sortierbar per `position`.
+- Abgehakte Artikel bleiben an ihrer Stelle und werden kontrastärmer
+  dargestellt.
+- Delimiter als Listeneinträge (fett, keine Checkbox). Der `#`-Button neben
+  Löschen wandelt einen Artikel in einen Delimiter und wieder zurück; der Name
+  bleibt erhalten.
+- „Einkauf erledigt“ öffnet ein Formular: Datum (heute), Markt (Bullet-Liste,
+  „woanders“), Gesamtpreis (optional). Verschiebt nur abgehakte Artikel in die
+  Historie, entfernt leere Delimiter, eine Transaktion. Commit-Punkt für den
+  Snapshot-Verlauf.
 
-  kann man dafür die db transaction logs selbst wiederverwenden? hat sqlite sowas?
-  
+## To-dos
 
-- vor dem einkaufen möchte ich einen intelligenten 'Einkauf vorbereiten' Pozess starten.
-  dazu möchte ich einen separaten knopf auf der seite.
-  Der Prozess soll KI gestützt stattfinden.
-  
-  Schritt 1: Fällige Einkäufe prüfen.
-  die historie der regelmäßig wiederkehrenden produkte mit der aktuellen Liste abgleichen.
-  für fehlende Produkte schauen, wann der letzte einkauf stattfand, und wie lange es her ist. 
-  wird das produkt z.B. im schnitt jede woche gekauft, und der letzte Einkauf ist eine woche her: vorschlagen.
+- Sortierbar.
 
-  Schritt 2: Die Einkaufsliste sortieren, nach gängigen bereichen im Supermarkt.
-  obst/gemüse, Nudeln und Konserven, Saucen, Süßes, Milchprodukte, Fleisch, TK, Reinigungsmittel etc. 
-  dazu muss die Darstellung der Liste diese Kategorien hergeben. 
+## Einkäufe (eigene Seite, Buch-Symbol)
 
-  Ich würde es einfach machen wollen. 
-  Da es nur eine Darstellung, und für die Historie irrelevant ist, würde ich In der Liste zwei Objekttypen zulassen:
-  items (checkboxen für produkte) und delimiter.
-  die AI kann dann einfach sortieren: delimiter (Obst), item (Äpfel), item (Birnen), delimiter (Konserven), item (Kidneybohnen), ...
-  zum anlegen von delimitern kann der nutzer ein item anlegen und zu einem delimiter umwandeln, indem er den '#' button links nebem dem löschen button drückt.
-  delimiter werden fett gerduckt und haben keine checkbox.
+- Alle Einkäufe mit Datum, Markt, Preis und Artikeln.
+- Markt und Gesamtpreis nachträglich änderbar.
 
-- abgehakte items bleiben in der Liste an der stelle, wo sie waren. sie werden weniger kontrastreich dargestellt.
-  nach dem Einkauf möchte ich einen 'Einkauf erledigt' Knopf drücken. 
-  Erst dann werden (nur abgehakte) Sachen in die History verschoben.
-  Leere sortierhilfen werden entfernt.
-  dabei geht ein kleines menü auf:
-    Datum (vorauswahl $heute)
-    Markt (bullet liste, vorauswahl: 'woanders')
-    Gesamtpreis (darf auch leer bleiben)
+## „Einkauf vorbereiten“
 
-  einkäufe (datum, markt, preis, dinge) sind eine eigene tabelle und unabhängig von der history der items.
+- Bewusster, KI-gestützter Prozess, gestartet über einen eigenen Button.
+  Zwei Schritte.
+- Schritt 1: fällige Produkte aus letztem Kauf plus durchschnittlichem Abstand
+  vorschlagen. Unter etwa drei Käufen pro Produkt zurückhaltend sein.
+- Schritt 2: nach Supermarkt-Bereichen sortieren (Delimiter für Obst/Gemüse,
+  Konserven, Saucen, Süßes, Milchprodukte, Fleisch, TK, Reinigungsmittel …,
+  darunter die Artikel).
 
-- einkäufe sollen über eine eigene Seite erreichbar sein (symbol: ein Buch)
-  über diese seite kann ich auch nachträglich details (z.b.) Markt und Gesamtpreis anpassen.
+## Änderungen
+
+Motivation und Design: `docs/snapshots.md`.
+
+- Umfang: nur die Einkaufsliste.
+- Vor jedem Listen-Schreibzugriff den Zustand davor als Snapshot speichern
+  (gleiche Transaktion).
+- Gruppierung nach Akteur beim Anzeigen, nicht beim Schreiben.
+- Diff per Mengen- und Reihenfolge-Vergleich, daraus die Zusammenfassung
+  („Lars: + Äpfel, Bananen; Sortierung angepasst“).
+- Wiederherstellen transaktional; sichert vorher den aktuellen Zustand.
+- Akteur und Herkunft (`user` / `ai`) setzt der Server.
+- Etwa die letzten 50 Snapshots behalten.
+- „Einkauf erledigt“ löscht den Verlauf.
+- Eigener Navigationseintrag (linksdrehender Pfeil): Änderungen, Akteur,
+  KI-Kennzeichnung, Diff, Wiederherstellen.
+- Danach die Pflicht-Bestätigung der KI-Aufrufe entfernen.
 
 # Datenmodell
 
-- möglicherweise ergibt es sinn, vor diesen änderungen noch einmal das datenmodell zu überarbeiten
-  - shopitem (id, name)
-  - list-shopitems (id, item-id, type (item|delimiter))
-  - shopitem-history (id, item-id, datum)
-  - purchases (id, datum, markt, preis, text (name, name, name, ...))
-  (todo's bleiben hier bewusst ausgeblendet)
+Motivation und verworfene Alternativen: `docs/data-model.md`.
 
-  ggf. verbesserungsvorschlag?
-  
+```
+list_entries(id, type 'item'|'delimiter', name, position, checked_at)
+purchases(id, purchased_on, market, total_price_cents)
+purchase_items(purchase_id, name, price_cents)
+list_snapshots(id, snapshotted_at, actor, source 'user'|'ai', state_json)
+todos / todo_history / user_settings              unverändert
+```
+
+- Namen: trimmen, Mehrfach-Whitespace zusammenfassen, case-insensitiv
+  vergleichen; Anzeige in der getippten Form.
+- Preise in Cent. `purchase_items.price_cents` bleibt vorerst nullable.
+- Markt als Text; „woanders“ ist nur die Vorauswahl.
+- Kein `shop_items`, kein `shopitem_history`, kein generisches Audit-Log.
+
+# Reihenfolge
+
+1. Datenmodell (`position`, Delimiter, `purchases`/`purchase_items`).
+2. Name in den Einstellungen, danach Assistant-Kontext.
+3. „Einkauf erledigt“ und Einkäufe-Seite.
+4. Sortieren (Einkauf), To-dos sortieren, „Einkauf vorbereiten“.
+5. Änderungen-Seite; danach die Pflicht-Bestätigung der KI-Aufrufe entfernen.
