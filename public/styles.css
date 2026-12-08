@@ -1729,7 +1729,8 @@ input[type="checkbox"] {
 }
 
 .field--name {
-  flex: 0 1 260px;
+  flex: 0 0 auto;
+  width: min(260px, 100%);
   max-width: 260px;
 }
 
@@ -1957,7 +1958,8 @@ input[type="checkbox"] {
 }
 
 .field--time {
-  flex: 0 1 160px;
+  flex: 0 0 auto;
+  width: min(160px, 100%);
   max-width: 160px;
 }
 
@@ -2534,10 +2536,12 @@ input[type="checkbox"] {
   }
 
   .field--name {
+    width: min(260px, 100%);
     max-width: 260px;
   }
 
   .field--time {
+    width: min(160px, 100%);
     max-width: 160px;
   }
 
