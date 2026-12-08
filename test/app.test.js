@@ -153,7 +153,7 @@ test('a new database contains exactly the seeded admin', async () => {
   assert.equal(users.length, 1);
   assert.equal(users[0].email, 'haushalt-admin@co3d.eu');
   assert.equal(users[0].is_admin, true);
-  assert.equal(store.getMeta('schema_version'), '2');
+  assert.equal(store.getMeta('schema_version'), '3');
 });
 
 test('magic link authorizes the browser token and logs the admin in', async () => {
@@ -283,60 +283,273 @@ test('admins can edit the whitelist, normal users cannot, last admin is protecte
   assert.equal(promote.data.user.is_admin, true);
 });
 
-test('shopping items record purchases and feed the history/suggestions', async () => {
+test('shopping entries stay in the list until the purchase is completed', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
   await loginAs(api, 'haushalt-admin@co3d.eu');
 
   const added = await api.request('/api/shopping', {
     method: 'POST',
-    body: { name: 'Hafermilch' },
+    body: { name: '  Hafer  milch ' },
   });
   assert.equal(added.response.status, 201);
-  assert.equal(added.data.item.name, 'Hafermilch');
+  assert.equal(added.data.entry.name, 'Hafer milch');
+  assert.equal(added.data.entry.type, 'item');
 
   const duplicate = await api.request('/api/shopping', {
     method: 'POST',
-    body: { name: 'hafermilch' },
+    body: { name: 'hafer MILCH' },
   });
   assert.equal(duplicate.response.status, 200);
   assert.equal(duplicate.data.created, false);
 
-  const purchased = await api.request(`/api/shopping/${added.data.item.id}`, {
+  const checked = await api.request(`/api/shopping/${added.data.entry.id}`, {
     method: 'PATCH',
-    body: { purchased: true },
+    body: { checked: true },
   });
-  assert.equal(purchased.response.status, 200);
-  assert.ok(purchased.data.item.purchased_on);
+  assert.equal(checked.response.status, 200);
+  assert.ok(checked.data.entry.checked_at);
 
-  const list = await api.request('/api/shopping');
-  assert.equal(list.data.active.length, 0);
-  assert.equal(list.data.completed.length, 1);
-  assert.equal(list.data.history.length, 1);
-  assert.equal(list.data.history[0].name, 'Hafermilch');
-  assert.ok(list.data.suggestions.includes('Hafermilch'));
+  const beforeComplete = await api.request('/api/shopping');
+  assert.equal(beforeComplete.data.entries.length, 1);
+  assert.ok(beforeComplete.data.entries[0].checked_at);
+  assert.equal(beforeComplete.data.suggestions.length, 0);
 
-  const reopened = await api.request(`/api/shopping/${added.data.item.id}`, {
+  const completed = await api.request('/api/shopping/complete', {
+    method: 'POST',
+    body: {
+      purchased_on: '2026-12-08',
+      market: 'Rewe',
+      total_price_cents: 4280,
+    },
+  });
+  assert.equal(completed.response.status, 200);
+  assert.equal(completed.data.purchase.market, 'Rewe');
+  assert.equal(completed.data.purchase.total_price_cents, 4280);
+  assert.deepEqual(
+    completed.data.purchase.items.map((item) => item.name),
+    ['Hafer milch'],
+  );
+
+  const afterComplete = await api.request('/api/shopping');
+  assert.equal(afterComplete.data.entries.length, 0);
+  assert.ok(afterComplete.data.suggestions.includes('Hafer milch'));
+  assert.ok(afterComplete.data.markets.includes('Rewe'));
+
+  const purchases = await api.request('/api/purchases');
+  assert.equal(purchases.data.purchases.length, 1);
+  assert.equal(purchases.data.purchases[0].items[0].name, 'Hafer milch');
+
+  const edited = await api.request(`/api/purchases/${completed.data.purchase.id}`, {
     method: 'PATCH',
-    body: { purchased: false },
+    body: { market: 'Edeka', total_price_cents: 3999 },
   });
-  assert.equal(reopened.response.status, 200);
-  assert.equal(reopened.data.item.purchased_at, null);
+  assert.equal(edited.response.status, 200);
+  assert.equal(edited.data.purchase.market, 'Edeka');
+  assert.equal(edited.data.purchase.total_price_cents, 3999);
+});
 
-  const afterReopen = await api.request('/api/shopping');
-  assert.equal(afterReopen.data.history.length, 0);
+test('delimiters are list entries, survive completion with items and vanish when empty', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
 
-  await api.request(`/api/shopping/${added.data.item.id}`, {
+  async function add(name) {
+    const response = await api.request('/api/shopping', { method: 'POST', body: { name } });
+    return response.data.entry;
+  }
+
+  const emptyDelimiter = await add('Leer');
+  await api.request(`/api/shopping/${emptyDelimiter.id}`, {
     method: 'PATCH',
-    body: { purchased: true },
+    body: { type: 'delimiter' },
   });
-  const cleared = await api.request('/api/shopping/clear', { method: 'POST' });
-  assert.equal(cleared.response.status, 200);
-  assert.equal(cleared.data.removed, 1);
 
-  const afterClear = await api.request('/api/shopping');
-  assert.equal(afterClear.data.completed.length, 0);
-  assert.equal(afterClear.data.history.length, 1);
+  const usedDelimiter = await add('Obst & Gemüse');
+  await api.request(`/api/shopping/${usedDelimiter.id}`, {
+    method: 'PATCH',
+    body: { type: 'delimiter' },
+  });
+
+  const apple = await add('Apfel');
+  const pear = await add('Birne');
+  await api.request(`/api/shopping/${apple.id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+
+  const beforeComplete = await api.request('/api/shopping');
+  assert.deepEqual(
+    beforeComplete.data.entries.map((entry) => `${entry.type}:${entry.name}`),
+    ['delimiter:Leer', 'delimiter:Obst & Gemüse', 'item:Apfel', 'item:Birne'],
+  );
+
+  const completed = await api.request('/api/shopping/complete', {
+    method: 'POST',
+    body: { purchased_on: '2026-12-08', market: 'Rewe', total_price_cents: null },
+  });
+  assert.equal(completed.response.status, 200);
+
+  const afterComplete = await api.request('/api/shopping');
+  assert.deepEqual(
+    afterComplete.data.entries.map((entry) => `${entry.type}:${entry.name}`),
+    ['delimiter:Obst & Gemüse', 'item:Birne'],
+  );
+  assert.ok(afterComplete.data.entries.every((entry) => entry.checked_at === null));
+  assert.equal(afterComplete.data.entries[1].id, pear.id);
+
+  const changes = await api.request('/api/changes');
+  assert.equal(changes.data.changes.length, 0);
+});
+
+test('changes are grouped by actor and can be restored transactionally', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  await api.request('/api/settings', {
+    method: 'PATCH',
+    body: { name: 'Lars' },
+  });
+
+  const apple = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Äpfel' },
+  });
+  await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Bananen' },
+  });
+  await api.request(`/api/shopping/${apple.data.entry.id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+
+  const changes = await api.request('/api/changes');
+  assert.equal(changes.response.status, 200);
+  assert.equal(changes.data.changes.length, 1);
+  const group = changes.data.changes[0];
+  assert.equal(group.actorName, 'Lars');
+  assert.equal(group.source, 'user');
+  assert.match(group.diff.summary, /Äpfel/);
+  assert.match(group.diff.summary, /Bananen/);
+
+  const restored = await api.request(`/api/changes/${group.id}/restore`, { method: 'POST' });
+  assert.equal(restored.response.status, 200);
+  assert.equal(restored.data.entries.length, 0);
+
+  const afterRestore = await api.request('/api/shopping');
+  assert.equal(afterRestore.data.entries.length, 0);
+
+  const afterChanges = await api.request('/api/changes');
+  assert.equal(afterChanges.data.changes.length, 2);
+  assert.match(afterChanges.data.changes[0].diff.summary, /Äpfel, Bananen/);
+});
+
+test('todos can be reordered by position', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const first = await api.request('/api/todos', { method: 'POST', body: { title: 'Erstens' } });
+  const second = await api.request('/api/todos', { method: 'POST', body: { title: 'Zweitens' } });
+  const third = await api.request('/api/todos', { method: 'POST', body: { title: 'Drittens' } });
+
+  const reordered = await api.request('/api/todos/reorder', {
+    method: 'POST',
+    body: { ids: [third.data.todo.id, first.data.todo.id, second.data.todo.id] },
+  });
+  assert.equal(reordered.response.status, 200);
+
+  const list = await api.request('/api/todos');
+  assert.deepEqual(
+    list.data.open.map((todo) => todo.title),
+    ['Drittens', 'Erstens', 'Zweitens'],
+  );
+});
+
+test('settings store the display name for the assistant and changes page', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  const saved = await api.request('/api/settings', {
+    method: 'PATCH',
+    body: { name: '  Lars   Conrad  ' },
+  });
+  assert.equal(saved.response.status, 200);
+  assert.equal(saved.data.name, 'Lars Conrad');
+
+  const loaded = await api.request('/api/settings');
+  assert.equal(loaded.data.name, 'Lars Conrad');
+});
+
+test('preparing a purchase suggests due products and groups the list by market areas', async () => {
+  const { store, client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  for (const day of ['2026-11-01', '2026-11-10', '2026-11-19']) {
+    const { entry } = store.addShoppingEntry({
+      name: 'Milch',
+      email: 'haushalt-admin@co3d.eu',
+    });
+    store.updateShoppingEntry({
+      id: entry.id,
+      checked: true,
+      email: 'haushalt-admin@co3d.eu',
+    });
+    store.completeShopping({
+      purchasedOn: day,
+      market: 'Rewe',
+      totalPriceCents: null,
+      email: 'haushalt-admin@co3d.eu',
+    });
+  }
+
+  const prepared = await api.request('/api/shopping/prepare', { method: 'POST' });
+  assert.equal(prepared.response.status, 200);
+  assert.ok(prepared.data.items.some((item) => item.name === 'Milch'));
+
+  const applied = await api.request('/api/shopping/prepare/apply', {
+    method: 'POST',
+    body: { names: ['Milch', 'Apfel'] },
+  });
+  assert.equal(applied.response.status, 200);
+  assert.ok(applied.data.sections.some((section) => section.name === 'Milchprodukte'));
+  assert.ok(applied.data.sections.some((section) => section.name === 'Obst & Gemüse'));
+
+  const types = applied.data.entries.map((entry) => entry.type);
+  assert.ok(types.includes('delimiter'));
+  const names = applied.data.entries.map((entry) => entry.name);
+  assert.ok(names.includes('Milch'));
+  assert.ok(names.includes('Apfel'));
+
+  const changes = await api.request('/api/changes');
+  assert.equal(changes.data.changes[0].source, 'ai');
+});
+
+test('step 2 prepares the current list even when step 1 has no due products', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'haushalt-admin@co3d.eu');
+
+  await api.request('/api/shopping', { method: 'POST', body: { name: 'Apfel' } });
+  await api.request('/api/shopping', { method: 'POST', body: { name: 'Spülmittel' } });
+
+  const prepared = await api.request('/api/shopping/prepare', { method: 'POST' });
+  assert.equal(prepared.response.status, 200);
+  assert.deepEqual(prepared.data.items, []);
+
+  const applied = await api.request('/api/shopping/prepare/apply', {
+    method: 'POST',
+    body: { names: [] },
+  });
+  assert.equal(applied.response.status, 200);
+  assert.deepEqual(
+    applied.data.entries.map((entry) => entry.name),
+    ['Obst & Gemüse', 'Apfel', 'Reinigungsmittel', 'Spülmittel'],
+  );
 });
 
 test('shopping and todos live on separate pages', async () => {
@@ -532,25 +745,30 @@ test('push subscriptions are stored and test notifications use them', async () =
   assert.equal(store.listPushSubscriptions().length, 0);
 });
 
-test('notification troubleshooting page requires auth and ships its UI hooks', async () => {
+test('notification troubleshooting is a section on the settings page', async () => {
   const { client, loginAs } = await makeSetup();
 
   const anonymous = client();
-  const blocked = await anonymous.request('/benachrichtigungen');
+  const blocked = await anonymous.request('/einstellungen');
   assert.equal(blocked.response.status, 302);
   assert.equal(blocked.response.headers.get('location'), '/login');
 
   const api = client();
   await loginAs(api, 'haushalt-admin@co3d.eu');
 
-  const page = await api.request('/benachrichtigungen');
+  const redirect = await api.request('/benachrichtigungen');
+  assert.equal(redirect.response.status, 302);
+  assert.equal(redirect.response.headers.get('location'), '/einstellungen#mitteilungen');
+
+  const page = await api.request('/einstellungen');
   assert.equal(page.response.status, 200);
-  assert.match(page.data, /Erinnerungen einrichten/);
+  assert.match(page.data, /id="mitteilungen"/);
   assert.match(page.data, /id="status-card"/);
   assert.match(page.data, /id="btn-enable"/);
   assert.match(page.data, /id="btn-test"/);
   assert.match(page.data, /\/push-client\.js/);
   assert.match(page.data, /\/notifications\.js/);
+  assert.doesNotMatch(page.data, /href="\/benachrichtigungen"/);
 });
 
 test('push status reports server-side subscriptions without exposing endpoints', async () => {
@@ -780,11 +998,13 @@ test('mutating requests with a foreign origin are rejected', async () => {
   assert.equal(rejected.response.status, 403);
 });
 
-test('assistant proposes breakfast from purchase history and applies it', async () => {
-  const { store, config, client, loginAs } = await makeSetup();
+test('assistant applies breakfast suggestions from purchase history directly', async () => {
+  const { store, client, loginAs } = await makeSetup();
   const api = client();
   await loginAs(api, 'haushalt-admin@co3d.eu');
+  store.setUserName('haushalt-admin@co3d.eu', 'Lars');
 
+  let day = 1;
   for (const [name, times] of [
     ['Hafermilch', 3],
     ['Brot', 2],
@@ -792,46 +1012,52 @@ test('assistant proposes breakfast from purchase history and applies it', async 
     ['Eier', 1],
   ]) {
     for (let index = 0; index < times; index += 1) {
-      const { item } = store.addShoppingItem({ name, email: 'haushalt-admin@co3d.eu' });
-      store.setShoppingPurchased({
-        id: item.id,
-        purchased: true,
+      const { entry } = store.addShoppingEntry({
+        name,
         email: 'haushalt-admin@co3d.eu',
-        timezone: config.timezone,
       });
+      store.updateShoppingEntry({
+        id: entry.id,
+        checked: true,
+        email: 'haushalt-admin@co3d.eu',
+      });
+      store.completeShopping({
+        purchasedOn: `2026-11-${String(day).padStart(2, '0')}`,
+        market: 'Rewe',
+        totalPriceCents: null,
+        email: 'haushalt-admin@co3d.eu',
+      });
+      day += 1;
     }
   }
 
-  const proposalResponse = await api.request('/api/assistant', {
+  const response = await api.request('/api/assistant', {
     method: 'POST',
     body: { text: 'Unser übliches Frühstück' },
   });
-  assert.equal(proposalResponse.response.status, 200);
-  assert.equal(proposalResponse.data.proposal.provider, 'mock');
+  assert.equal(response.response.status, 200);
+  assert.equal(response.data.proposal.provider, 'mock');
 
-  const proposal = proposalResponse.data.proposal;
-  const names = proposal.shopping.map((item) => item.name);
+  const names = response.data.proposal.shopping.map((item) => item.name);
   assert.ok(names.includes('Hafermilch'));
   assert.ok(names.includes('Brot'));
   assert.ok(names.includes('Eier'));
   assert.ok(!names.includes('Spülmittel'));
-  assert.equal(proposal.shopping[0].source, 'history');
-
-  const applyResponse = await api.request('/api/assistant/apply', {
-    method: 'POST',
-    body: { shopping: proposal.shopping, todos: proposal.todos },
-  });
-  assert.equal(applyResponse.response.status, 200);
-  assert.equal(applyResponse.data.applied.shopping.length, proposal.shopping.length);
+  assert.equal(response.data.proposal.shopping[0].source, 'history');
 
   const active = store
-    .listShoppingItems()
-    .filter((item) => item.purchased_at === null)
-    .map((item) => item.name);
+    .listShoppingEntries()
+    .filter((entry) => entry.type === 'item')
+    .map((entry) => entry.name);
   assert.ok(active.includes('Hafermilch'));
   assert.ok(active.includes('Brot'));
   assert.ok(active.includes('Eier'));
   assert.ok(!active.includes('Spülmittel'));
+
+  const changes = await api.request('/api/changes');
+  assert.equal(changes.data.changes.length, 1);
+  assert.equal(changes.data.changes[0].source, 'ai');
+  assert.equal(changes.data.changes[0].actorName, 'Lars');
 });
 
 test('assistant endpoints require authorization', async () => {

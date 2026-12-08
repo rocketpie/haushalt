@@ -26,6 +26,20 @@ function normalizeEmail(value) {
   return String(value || '').trim().toLowerCase();
 }
 
+// Product names are compared case-insensitively. Collapsing all whitespace means
+// "Milch  " and "Milch" share one series instead of splitting the purchase
+// history into variants.
+function normalizeName(value) {
+  return String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function nameKey(value) {
+  return normalizeName(value).toLowerCase();
+}
+
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function isValidEmail(value) {
@@ -122,6 +136,8 @@ module.exports = {
   randomToken,
   sha256,
   normalizeEmail,
+  normalizeName,
+  nameKey,
   isValidEmail,
   localDate,
   localHour,

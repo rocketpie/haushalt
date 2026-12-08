@@ -25,12 +25,19 @@
 }
 
 html {
+  height: 100%;
   scroll-behavior: smooth;
+  overscroll-behavior: none;
 }
 
 body {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  height: 100dvh;
   margin: 0;
-  min-height: 100vh;
+  overflow: hidden;
+  overscroll-behavior: none;
   color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial,
     sans-serif;
@@ -42,6 +49,14 @@ body {
     linear-gradient(180deg, #f5f1e8 0%, #eee8db 100%);
   background-attachment: fixed;
   -webkit-font-smoothing: antialiased;
+}
+
+body > main {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 body.modal-open {
@@ -114,6 +129,7 @@ button {
   position: sticky;
   top: 0;
   z-index: 20;
+  flex: none;
   border-bottom: 1px solid var(--line);
   background: rgba(246, 242, 233, 0.84);
   backdrop-filter: blur(14px);
@@ -189,19 +205,19 @@ button {
 .nav-icon {
   display: inline-flex;
   flex: none;
-  width: 15px;
-  height: 15px;
+  width: 22px;
+  height: 22px;
 }
 
 .nav-icon svg {
-  width: 15px;
-  height: 15px;
+  width: 22px;
+  height: 22px;
 }
 
 .nav-link--icon {
   justify-content: center;
-  width: 33px;
-  height: 33px;
+  width: 40px;
+  height: 40px;
   padding: 0;
 }
 
@@ -352,6 +368,7 @@ input[type="text"],
 input:not([type]),
 input[type="date"],
 input[type="time"],
+input[type="number"],
 input[type="search"] {
   width: 100%;
   min-height: 44px;
@@ -374,6 +391,7 @@ input[type="text"]:focus,
 input:not([type]):focus,
 input[type="date"]:focus,
 input[type="time"]:focus,
+input[type="number"]:focus,
 input[type="search"]:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(47, 107, 79, 0.14);
@@ -1152,6 +1170,19 @@ input[type="checkbox"] {
   letter-spacing: -0.02em;
 }
 
+.list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -6px 0 16px;
+}
+
+.list-actions .btn svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
 .list-section {
   display: block;
 }
@@ -1436,11 +1467,6 @@ input[type="checkbox"] {
   line-height: 1.4;
 }
 
-.item--done .item-name {
-  color: var(--muted);
-  text-decoration: line-through;
-}
-
 .item-date {
   flex: none;
   color: var(--muted);
@@ -1450,6 +1476,72 @@ input[type="checkbox"] {
 
 .item:hover .icon-btn {
   opacity: 1;
+}
+
+.drag-handle {
+  touch-action: none;
+  cursor: grab;
+  color: var(--muted);
+  opacity: 0.62;
+}
+
+.drag-handle svg {
+  width: 18px;
+  height: 18px;
+}
+
+.drag-handle:hover,
+.drag-handle:active {
+  background: var(--surface-2);
+  color: var(--ink);
+  opacity: 1;
+}
+
+.item.is-dragging {
+  background: var(--accent-soft);
+  border-radius: 10px;
+  opacity: 0.75;
+}
+
+.item-toggle {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 27px;
+  height: 27px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 750;
+  cursor: pointer;
+  opacity: 0.5;
+}
+
+.item-toggle:hover,
+.item-toggle.is-active {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+  opacity: 1;
+}
+
+.item--delimiter {
+  margin-top: 12px;
+  border-bottom-color: transparent;
+}
+
+.item--delimiter .item-name {
+  font-weight: 760;
+  letter-spacing: 0.01em;
+}
+
+.item--done .item-name {
+  color: var(--muted);
+  opacity: 0.72;
+  text-decoration: line-through;
 }
 
 .empty-state {
@@ -1614,6 +1706,188 @@ input[type="checkbox"] {
   color: #8a938c;
 }
 
+/* --------------------------------------------------------------- settings */
+
+.settings-section {
+  margin-top: 28px;
+  scroll-margin-top: 20px;
+}
+
+.settings-subhead {
+  align-items: flex-start;
+  margin-bottom: 16px;
+}
+
+.settings-subhead h2 {
+  margin: 0 0 4px;
+  font-size: clamp(1.6rem, 3vw, 2.1rem);
+  letter-spacing: -0.035em;
+}
+
+.settings-subhead .muted {
+  margin: 0;
+}
+
+.field--name {
+  flex: 0 1 260px;
+  max-width: 260px;
+}
+
+.account-actions {
+  margin-top: 20px;
+}
+
+.account-actions form {
+  margin: 0;
+}
+
+.settings-footer {
+  margin-top: 24px;
+  border-top: none;
+}
+
+/* --------------------------------------------------------------- purchases */
+
+.purchase-list,
+.change-list {
+  display: grid;
+  gap: 16px;
+}
+
+.purchase-head,
+.change-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.purchase-title h2 {
+  margin: 0 0 3px;
+  font-size: 1.25rem;
+  letter-spacing: -0.025em;
+}
+
+.purchase-title p {
+  margin: 0;
+  font-size: 0.82rem;
+}
+
+.purchase-summary {
+  display: grid;
+  justify-items: end;
+  gap: 3px;
+  flex: none;
+  text-align: right;
+}
+
+.purchase-summary strong {
+  font-size: 1.05rem;
+}
+
+.purchase-summary span {
+  font-size: 0.75rem;
+}
+
+.purchase-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 0;
+  margin: 18px 0;
+  list-style: none;
+}
+
+.purchase-items li {
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.purchase-edit {
+  display: grid;
+  gap: 12px;
+  padding-top: 16px;
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.purchase-edit-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* ---------------------------------------------------------------- changes */
+
+.change-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.change-who strong {
+  font-size: 0.98rem;
+}
+
+.change-time {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.source-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.source-badge--ai {
+  background: var(--assistant-soft);
+  color: var(--assistant);
+}
+
+.change-summary {
+  margin: 12px 0 0;
+  font-size: 0.88rem;
+  line-height: 1.55;
+}
+
+.change-details {
+  display: grid;
+  gap: 5px;
+  margin: 12px 0 16px;
+}
+
+.change-detail {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  font-size: 0.8rem;
+}
+
+.change-detail-label {
+  flex: none;
+  min-width: 92px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.change-detail--add {
+  color: var(--accent-strong);
+}
+
+.change-detail--remove {
+  color: var(--danger);
+}
+
 /* ------------------------------------------------------------------ footer */
 
 .app-footer {
@@ -1683,8 +1957,8 @@ input[type="checkbox"] {
 }
 
 .field--time {
-  flex: 1 1 220px;
-  max-width: 260px;
+  flex: 0 1 160px;
+  max-width: 160px;
 }
 
 .settings-actions {
@@ -1982,6 +2256,71 @@ input[type="checkbox"] {
   font-size: 0.75rem;
 }
 
+.modal--form {
+  width: min(520px, 100%);
+  text-align: left;
+}
+
+.modal--form h2 {
+  text-align: center;
+}
+
+.modal--form > p {
+  text-align: center;
+}
+
+.modal-form {
+  display: grid;
+  gap: 14px;
+  margin-top: 18px;
+}
+
+.market-field {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.market-field legend {
+  width: 100%;
+  margin-bottom: 2px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+
+.market-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.market-option:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.market-option input[type="radio"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+
+.market-field > input[type="text"] {
+  flex-basis: 100%;
+}
+
 .modal-actions {
   display: flex;
   gap: 10px;
@@ -2194,8 +2533,12 @@ input[type="checkbox"] {
     align-items: stretch;
   }
 
+  .field--name {
+    max-width: 260px;
+  }
+
   .field--time {
-    max-width: none;
+    max-width: 160px;
   }
 
   .settings-actions .btn {

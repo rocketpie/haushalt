@@ -1,8 +1,11 @@
 'use strict';
 
 const {
+  formatTimeString,
   isValidDateString,
   localDate,
+  nameKey,
+  normalizeName,
   sha256,
   truncate,
 } = require('./util');
@@ -67,6 +70,69 @@ Regeln:
 - due_date nur setzen, wenn ein Datum erkennbar ist; sonst null. Das heutige Datum steht im Kontext.
 - Wenn der Wunsch unklar ist, frage in "reply" nach und liefere leere Listen.`;
 
+const ORGANIZE_PROMPT = `Du sortierst eine Einkaufsliste für einen Supermarkt.
+Antworte in der Sprache der Artikel und NUR mit einem JSON-Objekt, ohne Text davor oder danach:
+{
+  "sections": [
+    {"name": "Obst & Gemüse", "items": ["Apfel", "Banane"]}
+  ]
+}
+
+Regeln:
+- Ordne JEDEN Artikel genau einem Bereich zu.
+- Bereiche in sinnvoller Laufreihenfolge im Supermarkt: Obst & Gemüse, Backwaren, Milchprodukte, Fleisch & Wurst, Konserven, Saucen & Gewürze, Süßes, Getränke, Tiefkühl, Reinigungsmittel, Sonstiges.
+- Verwende deutsche Bereichsnamen. Lasse leere Bereiche weg.
+- Erfinde keine Artikel und ändere keine Artikelnamen.`;
+
+// The mock has to behave like a useful default, not like a real model. This
+// keyword map is therefore deliberately small and easy to correct.
+const MOCK_SECTIONS = [
+  {
+    name: 'Obst & Gemüse',
+    hints: ['apfel', 'banane', 'orange', 'zitrone', 'beere', 'traube', 'tomate', 'gurke', 'salat', 'kartoffel', 'zwiebel', 'karotte', 'möhre', 'zucchini', 'paprika', 'avocado', 'pilz'],
+  },
+  {
+    name: 'Backwaren',
+    hints: ['brot', 'brötchen', 'broetchen', 'baguette', 'croissant', 'toast', 'kuchen', 'gebäck', 'geback'],
+  },
+  {
+    name: 'Milchprodukte',
+    hints: ['milch', 'butter', 'käse', 'kaese', 'quark', 'joghurt', 'sahne', 'schmand', 'eier'],
+  },
+  {
+    name: 'Fleisch & Wurst',
+    hints: ['fleisch', 'wurst', 'schinken', 'salami', 'hähnchen', 'haehnchen', 'hack', 'steak', 'fisch', 'lachs'],
+  },
+  {
+    name: 'Konserven',
+    hints: ['dose', 'konserve', 'mais', 'bohnen', 'erbsen', 'oliven', 'thunfisch'],
+  },
+  {
+    name: 'Saucen & Gewürze',
+    hints: ['sauce', 'soße', 'sosse', 'ketchup', 'mayonnaise', 'senf', 'essig', 'öl', 'oel', 'gewürz', 'gewuerz', 'salz', 'pfeffer'],
+  },
+  {
+    name: 'Süßes',
+    hints: ['schokolade', 'keks', 'süß', 'suess', 'bonbon', 'gummibär', 'gummibaer', 'marmelade', 'honig', 'nutella', 'eis'],
+  },
+  {
+    name: 'Getränke',
+    hints: ['wasser', 'saft', 'limo', 'cola', 'bier', 'wein', 'kaffee', 'tee', 'kakao'],
+  },
+  {
+    name: 'Tiefkühl',
+    hints: ['tiefkühl', 'tiefkuehl', 'tk-', 'pizza', 'pommes', 'gemüse-mix', 'gemuese-mix'],
+  },
+  {
+    name: 'Reinigungsmittel',
+    hints: ['spülmittel', 'spuelmittel', 'waschmittel', 'reiniger', 'seife', 'shampoo', 'zahnpasta', 'papier', 'müllbeutel', 'muellbeutel'],
+  },
+  {
+    name: 'Sonstiges',
+    hints: [],
+  },
+];
+
 class AssistantError extends Error {
   constructor(message, { status = 502, detail = '' } = {}) {
     super(message);
@@ -77,16 +143,11 @@ class AssistantError extends Error {
 }
 
 function keyOf(value) {
-  return String(value ?? '').trim().toLowerCase();
+  return nameKey(value);
 }
 
 function cleanName(value, max) {
-  return truncate(
-    String(value ?? '')
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' '),
-    max,
-  );
+  return truncate(normalizeName(value), max);
 }
 
 function chatCompletionsUrl(baseUrl) {
@@ -97,18 +158,38 @@ function chatCompletionsUrl(baseUrl) {
   return `${base}/openai/v1/chat/completions`;
 }
 
-function buildContext(store, config, now = new Date()) {
+function buildContext(store, config, now = new Date(), email = null) {
   const stats = store.shoppingPurchaseStats(HISTORY_LIMIT);
-  const active = store.listShoppingItems().filter((item) => item.purchased_at === null);
+  const entries =
+    typeof store.listShoppingEntries === 'function'
+      ? store.listShoppingEntries()
+      : store.listShoppingItems().map((item) => ({ ...item, type: 'item' }));
+  const active = entries.filter((entry) => entry.type === 'item' && !entry.checked_at);
   const openTodos = store.listTodos().filter((todo) => todo.completed_at === null);
+
+  let userName = '';
+  let reminderHour = config.reminderHour;
+  let reminderMinute = 0;
+  if (email && typeof store.findUserByEmail === 'function') {
+    userName = store.findUserByEmail(email)?.name || '';
+  }
+  if (email && typeof store.getUserSettings === 'function') {
+    const settings = store.getUserSettings(email);
+    if (settings) {
+      reminderHour = settings.reminder_hour;
+      reminderMinute = settings.reminder_minute;
+    }
+  }
 
   return {
     today: localDate(config.timezone, now),
     timezone: config.timezone,
+    userName,
+    reminderTime: formatTimeString(reminderHour, reminderMinute),
     stats,
-    active: active.map((item) => item.name),
+    active: active.map((entry) => entry.name),
     openTodos: openTodos.map((todo) => todo.title),
-    activeNames: new Set(active.map((item) => keyOf(item.name))),
+    activeNames: new Set(active.map((entry) => keyOf(entry.name))),
     openTodoKeys: new Set(openTodos.map((todo) => keyOf(todo.title))),
   };
 }
@@ -116,6 +197,8 @@ function buildContext(store, config, now = new Date()) {
 function formatContext(context) {
   const lines = [
     `Heute ist ${context.today} (${context.timezone}).`,
+    `Name des Nutzers: ${context.userName || 'unbekannt'}`,
+    `Eigene Erinnerungszeit: ${context.reminderTime} (${context.timezone})`,
     `Offene Einkaufsliste: ${context.active.length ? context.active.join(', ') : '(leer)'}`,
   ];
   if (context.openTodos.length) {
@@ -145,6 +228,78 @@ function parsePlan(text) {
   } catch {
     throw new AssistantError('Der Assistent hat keine gültige Antwort geliefert.');
   }
+}
+
+function parseSections(text) {
+  const raw = String(text || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end <= start) {
+    throw new AssistantError('Der Assistent hat keine gültige Sortierung geliefert.');
+  }
+  try {
+    return JSON.parse(raw.slice(start, end + 1));
+  } catch {
+    throw new AssistantError('Der Assistent hat keine gültige Sortierung geliefert.');
+  }
+}
+
+function mockSections(items) {
+  const remaining = new Set(items.map((item) => keyOf(item)));
+  const sections = [];
+
+  for (const section of MOCK_SECTIONS) {
+    const matched = [];
+    for (const item of items) {
+      if (!remaining.has(keyOf(item))) continue;
+      if (section.hints.length === 0) continue;
+      if (section.hints.some((hint) => keyOf(item).includes(hint))) {
+        matched.push(item);
+        remaining.delete(keyOf(item));
+      }
+    }
+    if (matched.length > 0) sections.push({ name: section.name, items: matched });
+  }
+
+  const leftovers = items.filter((item) => remaining.has(keyOf(item)));
+  if (leftovers.length > 0) sections.push({ name: 'Sonstiges', items: leftovers });
+  return sections;
+}
+
+function normalizeSections(rawSections, items) {
+  const remaining = new Map();
+  for (const item of items) {
+    const name = cleanName(item, 200);
+    if (name && !remaining.has(keyOf(name))) remaining.set(keyOf(name), name);
+  }
+
+  const sections = [];
+  const input = Array.isArray(rawSections) ? rawSections : [];
+  for (const entry of input) {
+    const sectionName = cleanName(entry?.name, 60);
+    if (!sectionName) continue;
+    const sectionItems = [];
+    for (const value of Array.isArray(entry?.items) ? entry.items : []) {
+      const key = keyOf(value);
+      const name = remaining.get(key);
+      if (!name) continue;
+      sectionItems.push(name);
+      remaining.delete(key);
+    }
+    if (sectionItems.length > 0) {
+      sections.push({ name: sectionName, items: sectionItems });
+    }
+  }
+
+  const leftovers = [...remaining.values()];
+  if (leftovers.length > 0) {
+    sections.push({ name: 'Sonstiges', items: leftovers });
+  }
+  return sections;
 }
 
 function defaultReply(shopping, todos) {
@@ -344,7 +499,7 @@ function mockPlan({ text, context }) {
   };
 }
 
-async function callOpenAI({ text, context, settings, email, fetchImpl }) {
+async function callChat({ messages, settings, email, today, fetchImpl }) {
   const url = chatCompletionsUrl(settings.baseUrl);
   if (!url) {
     throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
@@ -352,10 +507,7 @@ async function callOpenAI({ text, context, settings, email, fetchImpl }) {
 
   const payload = {
     model: settings.model,
-    messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: `${formatContext(context)}\n\nAnfrage: ${text}` },
-    ],
+    messages,
     response_format: { type: 'json_object' },
     max_tokens: 800,
     stream: false,
@@ -364,7 +516,7 @@ async function callOpenAI({ text, context, settings, email, fetchImpl }) {
     'content-type': 'application/json',
     authorization: `Bearer ${settings.apiKey}`,
     'user-agent': 'haushalt/1.0',
-    'x-opencode-session': `haushalt-${sha256(email).slice(0, 16)}-${context.today}`,
+    'x-opencode-session': `haushalt-${sha256(email).slice(0, 16)}-${today}`,
   };
 
   async function send(body) {
@@ -414,7 +566,35 @@ async function callOpenAI({ text, context, settings, email, fetchImpl }) {
   if (typeof content !== 'string') {
     throw new AssistantError('Der Assistent hat keine Antwort geliefert.');
   }
+  return content;
+}
+
+async function callOpenAI({ text, context, settings, email, fetchImpl }) {
+  const content = await callChat({
+    messages: [
+      { role: 'system', content: SYSTEM_PROMPT },
+      { role: 'user', content: `${formatContext(context)}\n\nAnfrage: ${text}` },
+    ],
+    settings,
+    email,
+    today: context.today,
+    fetchImpl,
+  });
   return parsePlan(content);
+}
+
+async function callOpenAISections({ items, settings, email, today, fetchImpl }) {
+  const content = await callChat({
+    messages: [
+      { role: 'system', content: ORGANIZE_PROMPT },
+      { role: 'user', content: `Artikel:\n${items.join('\n')}` },
+    ],
+    settings,
+    email,
+    today,
+    fetchImpl,
+  });
+  return parseSections(content);
 }
 
 function createAssistant({
@@ -441,7 +621,7 @@ function createAssistant({
     if (!enabled) {
       throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
     }
-    const context = buildContext(store, config, now());
+    const context = buildContext(store, config, now(), email);
     const raw =
       provider === 'mock'
         ? mockPlan({ text, context })
@@ -453,13 +633,20 @@ function createAssistant({
     if (!enabled) {
       throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
     }
-    const context = buildContext(store, config, now());
+    const context = buildContext(store, config, now(), email);
     const normalized = normalizePlan(plan, context);
 
-    const shopping = normalized.shopping.map((entry) => {
-      const result = store.addShoppingItem({ name: entry.name, email });
-      return { name: result.item.name, created: result.created };
-    });
+    const names = normalized.shopping.map((entry) => entry.name);
+    const shopping =
+      typeof store.addShoppingEntries === 'function'
+        ? store
+            .addShoppingEntries({ names, email, source: 'ai' })
+            .map((entry) => ({ name: entry.name, created: true }))
+        : names.map((name) => {
+            const result = store.addShoppingItem({ name, email });
+            return { name: result.item.name, created: result.created };
+          });
+
     const todos = normalized.todos.map((entry) => {
       const todo = store.addTodo({
         title: entry.title,
@@ -472,7 +659,72 @@ function createAssistant({
     return { applied: { shopping, todos }, skipped: normalized.skipped };
   }
 
-  return { enabled, provider, propose, apply };
+  function dueSuggestions() {
+    if (typeof store.shoppingDueCandidates !== 'function') return [];
+    const open = new Set(
+      store
+        .listShoppingEntries()
+        .filter((entry) => entry.type === 'item' && !entry.checked_at)
+        .map((entry) => keyOf(entry.name)),
+    );
+    return store
+      .shoppingDueCandidates(localDate(config.timezone, now()), 24)
+      .filter((item) => !open.has(keyOf(item.name)))
+      .slice(0, 12);
+  }
+
+  async function organizeForMarket({ names = [], email }) {
+    if (!enabled) {
+      throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
+    }
+    const context = buildContext(store, config, now(), email);
+    const existing =
+      typeof store.listShoppingEntries === 'function'
+        ? store
+            .listShoppingEntries()
+            .filter((entry) => entry.type === 'item')
+            .map((entry) => entry.name)
+        : context.active;
+
+    const seen = new Set();
+    const items = [];
+    for (const value of [...existing, ...names]) {
+      const name = cleanName(value, 200);
+      if (!name || seen.has(keyOf(name))) continue;
+      seen.add(keyOf(name));
+      items.push(name);
+    }
+    if (items.length === 0) return { sections: [] };
+
+    const raw =
+      provider === 'mock'
+        ? mockSections(items)
+        : await callOpenAISections({
+            items,
+            settings,
+            email,
+            today: context.today,
+            fetchImpl,
+          });
+    return { sections: normalizeSections(raw.sections || raw, items) };
+  }
+
+  function applyMarketLayout({ sections, email }) {
+    if (typeof store.applyShoppingSections !== 'function') {
+      throw new AssistantError('Die Einkaufsliste kann nicht sortiert werden.', { status: 503 });
+    }
+    return store.applyShoppingSections({ sections, email, source: 'ai' });
+  }
+
+  return {
+    enabled,
+    provider,
+    propose,
+    apply,
+    dueSuggestions,
+    organizeForMarket,
+    applyMarketLayout,
+  };
 }
 
 module.exports = {
@@ -483,6 +735,9 @@ module.exports = {
   createAssistant,
   formatContext,
   mockPlan,
+  mockSections,
   normalizePlan,
+  normalizeSections,
   parsePlan,
+  parseSections,
 };

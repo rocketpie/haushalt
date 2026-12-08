@@ -7,8 +7,11 @@ const {
   buildContext,
   chatCompletionsUrl,
   createAssistant,
+  formatContext,
   mockPlan,
+  mockSections,
   normalizePlan,
+  normalizeSections,
   parsePlan,
 } = require('../src/assistant');
 const { buildConfig } = require('../src/config');
@@ -88,6 +91,36 @@ test('normalizePlan drops active items, duplicates and invalid dates', () => {
   assert.equal(plan.todos[0].title, 'Steuer');
   assert.equal(plan.todos[0].due_date, null);
   assert.ok(plan.skipped.some((entry) => entry.reason === 'active'));
+});
+
+test('assistant context always contains the user name and reminder time', () => {
+  const config = testConfig();
+  const store = {
+    ...fakeStore(),
+    findUserByEmail: () => ({ name: 'Lars' }),
+    getUserSettings: () => ({ reminder_hour: 7, reminder_minute: 30 }),
+  };
+  const context = buildContext(store, config, new Date('2026-12-06T10:00:00Z'), 'lars@example.org');
+  const text = formatContext(context);
+
+  assert.match(text, /Name des Nutzers: Lars/);
+  assert.match(text, /Eigene Erinnerungszeit: 07:30/);
+});
+
+test('market sections keep known products grouped and collect the rest', () => {
+  const sections = normalizeSections(
+    mockSections(['Milch', 'Apfel', 'Spülmittel', 'Unbekanntes']),
+    ['Milch', 'Apfel', 'Spülmittel', 'Unbekanntes'],
+  );
+
+  assert.deepEqual(
+    sections.map((section) => section.name),
+    ['Obst & Gemüse', 'Milchprodukte', 'Reinigungsmittel', 'Sonstiges'],
+  );
+  assert.deepEqual(
+    sections.flatMap((section) => section.items),
+    ['Apfel', 'Milch', 'Spülmittel', 'Unbekanntes'],
+  );
 });
 
 test('the mock selects breakfast-like items from the purchase history', () => {

@@ -10,7 +10,9 @@ const {
   isValidDateString,
   isValidEmail,
   localDate,
+  nameKey,
   normalizeEmail,
+  normalizeName,
   nowIso,
   parseTimeString,
   randomToken,
@@ -21,16 +23,147 @@ const {
   renderAdmin,
   renderAdminSessions,
   renderApp,
+  renderChanges,
   renderConfirmError,
   renderForbidden,
   renderLogin,
   renderMessagePage,
-  renderNotifications,
+  renderPurchases,
   renderSettings,
 } = require('./views');
 const { AssistantError, createAssistant } = require('./assistant');
 
 const DAY_MS = 86_400_000;
+const MAX_PRICE_CENTS = 100_000_000;
+
+function parsePriceCents(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const cents = Number(value);
+  if (!Number.isInteger(cents) || cents < 0 || cents > MAX_PRICE_CENTS) return undefined;
+  return cents;
+}
+
+function entryDiffKey(entry) {
+  return `${entry.type}:${nameKey(entry.name)}`;
+}
+
+function diffShoppingStates(before, after) {
+  const beforeByKey = new Map(before.map((entry) => [entryDiffKey(entry), entry]));
+  const afterByKey = new Map(after.map((entry) => [entryDiffKey(entry), entry]));
+
+  const added = [];
+  const removed = [];
+  const sectionsAdded = [];
+  const sectionsRemoved = [];
+  const checked = [];
+  const unchecked = [];
+
+  for (const entry of after) {
+    if (!beforeByKey.has(entryDiffKey(entry))) {
+      if (entry.type === 'item') added.push(entry.name);
+      else sectionsAdded.push(entry.name);
+    }
+  }
+  for (const entry of before) {
+    if (!afterByKey.has(entryDiffKey(entry))) {
+      if (entry.type === 'item') removed.push(entry.name);
+      else sectionsRemoved.push(entry.name);
+    }
+  }
+  for (const entry of after) {
+    if (entry.type !== 'item') continue;
+    const previous = beforeByKey.get(entryDiffKey(entry));
+    if (!previous) continue;
+    if (previous.checked_at === null && entry.checked_at !== null) checked.push(entry.name);
+    if (previous.checked_at !== null && entry.checked_at === null) unchecked.push(entry.name);
+  }
+
+  const commonKeys = new Set(
+    [...beforeByKey.keys()].filter((key) => afterByKey.has(key)),
+  );
+  const beforeOrder = before
+    .map(entryDiffKey)
+    .filter((key) => commonKeys.has(key))
+    .join('|');
+  const afterOrder = after
+    .map(entryDiffKey)
+    .filter((key) => commonKeys.has(key))
+    .join('|');
+  const reordered = beforeOrder !== afterOrder;
+
+  const summary = [];
+  if (added.length) summary.push(`+ ${added.join(', ')}`);
+  if (removed.length) summary.push(`− ${removed.join(', ')}`);
+  if (sectionsAdded.length) summary.push(`Abschnitt + ${sectionsAdded.join(', ')}`);
+  if (sectionsRemoved.length) summary.push(`Abschnitt − ${sectionsRemoved.join(', ')}`);
+  if (checked.length) summary.push(`abgehakt: ${checked.join(', ')}`);
+  if (unchecked.length) summary.push(`wieder offen: ${unchecked.join(', ')}`);
+  if (reordered) summary.push('Sortierung angepasst');
+
+  return {
+    added,
+    removed,
+    sectionsAdded,
+    sectionsRemoved,
+    checked,
+    unchecked,
+    reordered,
+    summary: summary.join('; ') || 'Keine sichtbaren Änderungen',
+  };
+}
+
+function hasVisibleDiff(diff) {
+  return (
+    diff.added.length > 0 ||
+    diff.removed.length > 0 ||
+    diff.sectionsAdded.length > 0 ||
+    diff.sectionsRemoved.length > 0 ||
+    diff.checked.length > 0 ||
+    diff.unchecked.length > 0 ||
+    diff.reordered
+  );
+}
+
+function buildShoppingChanges(store) {
+  const snapshots = store.listShoppingSnapshots();
+  const current = store.listShoppingEntries();
+  const groups = [];
+
+  snapshots.forEach((snapshot, index) => {
+    const after = index + 1 < snapshots.length ? snapshots[index + 1].state : current;
+    const diff = diffShoppingStates(snapshot.state, after);
+    if (!hasVisibleDiff(diff)) return;
+
+    const last = groups.at(-1);
+    if (last && last.actor === snapshot.actor && last.source === snapshot.source) {
+      const combined = diffShoppingStates(last.before, after);
+      // A restore that exactly undoes the same actor's previous edit should stay
+      // a separate step, otherwise redo would disappear from the page.
+      if (hasVisibleDiff(combined)) {
+        last.lastAt = snapshot.snapshotted_at;
+        last.count += 1;
+        last.diff = combined;
+        return;
+      }
+    }
+
+    // The before state is kept only while grouping. It makes the restore
+    // target explicit: the group restores to the state before its first change.
+    groups.push({
+      id: snapshot.id,
+      actor: snapshot.actor,
+      actorName: store.getUserName(snapshot.actor),
+      source: snapshot.source,
+      at: snapshot.snapshotted_at,
+      lastAt: snapshot.snapshotted_at,
+      count: 1,
+      before: snapshot.state,
+      diff,
+    });
+  });
+
+  return groups.map(({ before, ...group }) => group).reverse();
+}
 
 function parseCookies(header) {
   const cookies = {};
@@ -305,6 +438,16 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
   app.get('/einkauf', appPage('shopping'));
   app.get('/todos', appPage('todos'));
 
+  app.get('/einkaeufe', (req, res) => {
+    if (req.auth?.status !== 'authorized') return res.redirect('/login');
+    res.send(renderPurchases({ auth: req.auth }));
+  });
+
+  app.get('/aenderungen', (req, res) => {
+    if (req.auth?.status !== 'authorized') return res.redirect('/login');
+    res.send(renderChanges({ auth: req.auth }));
+  });
+
   app.get('/einstellungen', (req, res) => {
     if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
     res.send(renderSettings({ auth: req.auth }));
@@ -341,7 +484,7 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
 
   app.get('/benachrichtigungen', (req, res) => {
     if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
-    res.send(renderNotifications({ auth: req.auth }));
+    res.redirect(302, '/einstellungen#mitteilungen');
   });
 
   app.get('/auth/confirm', (req, res) => {
@@ -527,10 +670,12 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
 
   function settingsPayload(email) {
     const settings = store.getUserSettings(email);
+    const user = store.findUserByEmail(email);
     const hour = settings ? settings.reminder_hour : config.reminderHour;
     const minute = settings ? settings.reminder_minute : 0;
     return {
       email,
+      name: user?.name || '',
       reminderTime: formatTimeString(hour, minute),
       defaultReminderTime: formatTimeString(config.reminderHour),
       customReminderTime: Boolean(settings),
@@ -543,19 +688,31 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
   });
 
   app.patch('/api/settings', requireApiAuth, (req, res) => {
-    const raw = req.body?.reminder_time;
+    let changed = false;
 
-    if (raw === null || raw === '') {
-      store.deleteUserSettings(req.auth.email);
-      return res.json(settingsPayload(req.auth.email));
+    if (req.body?.name !== undefined) {
+      const name = truncate(normalizeName(req.body.name), 120);
+      store.setUserName(req.auth.email, name);
+      changed = true;
     }
 
-    const time = parseTimeString(raw);
-    if (!time) {
-      return res.status(400).json({ error: 'Bitte gib eine gültige Uhrzeit an.' });
+    if (req.body?.reminder_time !== undefined) {
+      const raw = req.body.reminder_time;
+      if (raw === null || raw === '') {
+        store.deleteUserSettings(req.auth.email);
+      } else {
+        const time = parseTimeString(raw);
+        if (!time) {
+          return res.status(400).json({ error: 'Bitte gib eine gültige Uhrzeit an.' });
+        }
+        store.setUserReminderTime(req.auth.email, time.hour, time.minute);
+      }
+      changed = true;
     }
 
-    store.setUserReminderTime(req.auth.email, time.hour, time.minute);
+    if (!changed) {
+      return res.status(400).json({ error: 'Keine Änderungen angegeben.' });
+    }
     res.json(settingsPayload(req.auth.email));
   });
 
@@ -605,7 +762,10 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
 
     try {
       const proposal = await assistantService.propose({ text, email: req.auth.email });
-      res.json({ proposal });
+      // The changes page is the safety net now; the assistant writes directly
+      // instead of making every proposal a confirmation dialog.
+      const result = assistantService.apply({ plan: proposal, email: req.auth.email });
+      res.json({ reply: proposal.reply, proposal, ...result });
     } catch (error) {
       const status = error instanceof AssistantError ? error.status : 502;
       logger.warn?.(`[assistant] ${error?.detail || error?.message || 'unknown error'}`);
@@ -618,44 +778,68 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     }
   });
 
-  app.post('/api/assistant/apply', requireApiAuth, (req, res) => {
+  app.post('/api/shopping/prepare', requireApiAuth, (req, res) => {
+    if (!assistantService.enabled) {
+      return res.status(503).json({ error: 'Der Assistent ist nicht konfiguriert.' });
+    }
+    res.json({
+      items: assistantService.dueSuggestions(),
+      today: localDate(config.timezone),
+    });
+  });
+
+  app.post('/api/shopping/prepare/apply', requireApiAuth, async (req, res) => {
     if (!assistantService.enabled) {
       return res.status(503).json({ error: 'Der Assistent ist nicht konfiguriert.' });
     }
 
-    const plan = req.body?.proposal || req.body;
-    if (!plan || typeof plan !== 'object' || Array.isArray(plan)) {
-      return res.status(400).json({ error: 'Ungültiger Vorschlag.' });
+    const limit = limiter.hit(`prepare:${req.auth.email}`, 10, 60_000);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfter || 60));
+      return res.status(429).json({ error: 'Zu viele Anfragen. Bitte kurz warten.' });
     }
 
+    const names = (Array.isArray(req.body?.names) ? req.body.names : [])
+      .map((value) => truncate(normalizeName(value), 200))
+      .filter(Boolean)
+      .slice(0, 100);
+
     try {
-      const result = assistantService.apply({ plan, email: req.auth.email });
-      res.json({ ok: true, ...result });
+      const { sections } = await assistantService.organizeForMarket({
+        names,
+        email: req.auth.email,
+      });
+      const entries = assistantService.applyMarketLayout({ sections, email: req.auth.email });
+      res.json({ ok: true, sections, entries });
     } catch (error) {
-      logger.warn?.(`[assistant] apply: ${error?.detail || error?.message || 'unknown error'}`);
-      res.status(500).json({ error: 'Der Vorschlag konnte nicht übernommen werden.' });
+      const status = error instanceof AssistantError ? error.status : 502;
+      logger.warn?.(`[assistant] prepare: ${error?.detail || error?.message || 'unknown error'}`);
+      res.status(status).json({
+        error:
+          error instanceof AssistantError
+            ? error.message
+            : 'Die Einkaufsliste konnte nicht sortiert werden.',
+      });
     }
   });
 
   // --------------------------------------------------------------- shopping API
 
   app.get('/api/shopping', requireApiAuth, (req, res) => {
-    const items = store.listShoppingItems();
     res.json({
-      active: items.filter((item) => item.purchased_at === null),
-      completed: items.filter((item) => item.purchased_at !== null),
-      history: store.shoppingHistory(20),
+      entries: store.listShoppingEntries(),
       suggestions: store.shoppingSuggestions(100),
+      markets: store.shoppingMarkets(),
       today: localDate(config.timezone),
     });
   });
 
   app.post('/api/shopping', requireApiAuth, (req, res) => {
-    const name = truncate(req.body?.name, 200);
+    const name = truncate(normalizeName(req.body?.name), 200);
     if (!name) return res.status(400).json({ error: 'Bitte gib einen Artikel ein.' });
 
-    const { item, created } = store.addShoppingItem({ name, email: req.auth.email });
-    res.status(created ? 201 : 200).json({ item, created });
+    const { entry, created } = store.addShoppingEntry({ name, email: req.auth.email });
+    res.status(created ? 201 : 200).json({ entry, created });
   });
 
   app.patch('/api/shopping/:id', requireApiAuth, (req, res) => {
@@ -663,18 +847,36 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     if (!Number.isInteger(id) || id < 1) {
       return res.status(400).json({ error: 'Ungültiger Artikel.' });
     }
-    if (typeof req.body?.purchased !== 'boolean') {
-      return res.status(400).json({ error: 'Ungültiger Status.' });
+
+    const patch = {};
+    if (req.body?.name !== undefined) {
+      const name = truncate(normalizeName(req.body.name), 200);
+      if (!name) return res.status(400).json({ error: 'Der Name darf nicht leer sein.' });
+      patch.name = name;
+    }
+    if (req.body?.type !== undefined) {
+      if (req.body.type !== 'item' && req.body.type !== 'delimiter') {
+        return res.status(400).json({ error: 'Ungültiger Eintragstyp.' });
+      }
+      patch.type = req.body.type;
+    }
+    if (req.body?.checked !== undefined) {
+      if (typeof req.body.checked !== 'boolean') {
+        return res.status(400).json({ error: 'Ungültiger Status.' });
+      }
+      patch.checked = req.body.checked;
+    }
+    if (Object.keys(patch).length === 0) {
+      return res.status(400).json({ error: 'Keine Änderungen angegeben.' });
     }
 
-    const item = store.setShoppingPurchased({
+    const result = store.updateShoppingEntry({
       id,
-      purchased: req.body.purchased,
+      ...patch,
       email: req.auth.email,
-      timezone: config.timezone,
     });
-    if (!item) return res.status(404).json({ error: 'Artikel nicht gefunden.' });
-    res.json({ item });
+    if (!result) return res.status(404).json({ error: 'Artikel nicht gefunden.' });
+    res.json({ entry: result.entry });
   });
 
   app.delete('/api/shopping/:id', requireApiAuth, (req, res) => {
@@ -682,14 +884,103 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     if (!Number.isInteger(id) || id < 1) {
       return res.status(400).json({ error: 'Ungültiger Artikel.' });
     }
-    if (!store.deleteShoppingItem(id)) {
+    if (!store.deleteShoppingEntry({ id, email: req.auth.email })) {
       return res.status(404).json({ error: 'Artikel nicht gefunden.' });
     }
     res.json({ ok: true });
   });
 
-  app.post('/api/shopping/clear', requireApiAuth, (req, res) => {
-    res.json({ ok: true, removed: store.clearPurchasedShoppingItems() });
+  app.post('/api/shopping/reorder', requireApiAuth, (req, res) => {
+    if (!Array.isArray(req.body?.ids)) {
+      return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
+    }
+    const ids = req.body.ids.map((id) => Number(id));
+    if (ids.some((id) => !Number.isInteger(id) || id < 1)) {
+      return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
+    }
+
+    const entries = store.reorderShoppingEntries({ ids, email: req.auth.email });
+    if (!entries) return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
+    res.json({ entries });
+  });
+
+  app.post('/api/shopping/complete', requireApiAuth, (req, res) => {
+    const purchasedOn = req.body?.purchased_on;
+    if (!isValidDateString(purchasedOn)) {
+      return res.status(400).json({ error: 'Bitte gib ein gültiges Datum an.' });
+    }
+
+    const market = truncate(normalizeName(req.body?.market), 120);
+    if (!market) {
+      return res.status(400).json({ error: 'Bitte wähle einen Markt.' });
+    }
+
+    const totalPriceCents = parsePriceCents(req.body?.total_price_cents);
+    if (totalPriceCents === undefined) {
+      return res.status(400).json({ error: 'Bitte gib einen gültigen Gesamtpreis an.' });
+    }
+
+    const purchase = store.completeShopping({
+      purchasedOn,
+      market,
+      totalPriceCents,
+      email: req.auth.email,
+    });
+    if (!purchase) {
+      return res.status(409).json({ error: 'Es sind keine Artikel abgehakt.' });
+    }
+    res.json({ purchase });
+  });
+
+  // -------------------------------------------------------------- purchases API
+
+  app.get('/api/purchases', requireApiAuth, (req, res) => {
+    res.json({ purchases: store.listPurchases() });
+  });
+
+  app.patch('/api/purchases/:id', requireApiAuth, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültiger Einkauf.' });
+    }
+
+    const patch = {};
+    if (req.body?.market !== undefined) {
+      const market = truncate(normalizeName(req.body.market), 120);
+      if (!market) return res.status(400).json({ error: 'Bitte gib einen Markt an.' });
+      patch.market = market;
+    }
+    if (req.body?.total_price_cents !== undefined) {
+      const cents = parsePriceCents(req.body.total_price_cents);
+      if (cents === undefined) {
+        return res.status(400).json({ error: 'Bitte gib einen gültigen Gesamtpreis an.' });
+      }
+      patch.totalPriceCents = cents;
+    }
+    if (Object.keys(patch).length === 0) {
+      return res.status(400).json({ error: 'Keine Änderungen angegeben.' });
+    }
+
+    const purchase = store.updatePurchase({ id, ...patch });
+    if (!purchase) return res.status(404).json({ error: 'Einkauf nicht gefunden.' });
+    res.json({ purchase });
+  });
+
+  // ---------------------------------------------------------------- changes API
+
+  app.get('/api/changes', requireApiAuth, (req, res) => {
+    res.json({ changes: buildShoppingChanges(store) });
+  });
+
+  app.post('/api/changes/:id/restore', requireApiAuth, (req, res) => {
+    const id = Number.parseInt(req.params.id, 10);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({ error: 'Ungültige Änderung.' });
+    }
+
+    const entries = store.restoreShoppingSnapshot({ id, email: req.auth.email });
+    if (!entries) return res.status(404).json({ error: 'Änderung nicht gefunden.' });
+    res.json({ ok: true, entries });
   });
 
   // ------------------------------------------------------------------ todo API
@@ -717,6 +1008,20 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
 
     const todo = store.addTodo({ title, dueDate, email: req.auth.email });
     res.status(201).json({ todo });
+  });
+
+  app.post('/api/todos/reorder', requireApiAuth, (req, res) => {
+    if (!Array.isArray(req.body?.ids)) {
+      return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
+    }
+    const ids = req.body.ids.map((id) => Number(id));
+    if (ids.some((id) => !Number.isInteger(id) || id < 1)) {
+      return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
+    }
+
+    const todos = store.reorderTodos(ids);
+    if (!todos) return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
+    res.json({ todos });
   });
 
   app.patch('/api/todos/:id', requireApiAuth, (req, res) => {

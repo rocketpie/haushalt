@@ -4,8 +4,8 @@ A small, self-hosted household secretary App
 
 ## Einkaufsliste
 
-- Items und Sortierhilfen sind frei sortierbar.
-- Einkaufs-Historie
+- Artikel und Abschnitte sind frei sortierbar.
+- Historie abgeschlossener Einkäufe mit Datum, Markt, Preis und Artikeln.
 - Autocomplete aus der Historie.
 
 ## TODOs

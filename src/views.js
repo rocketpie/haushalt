@@ -4,7 +4,7 @@ const { formatGermanDate } = require('./util');
 
 // Bump this whenever static assets change. The versioned URL bypasses an old
 // service-worker cache even before the new worker has taken over.
-const ASSET_VERSION = '2026-12-07-2';
+const ASSET_VERSION = '2026-12-08-3';
 
 function assetUrl(src) {
   const separator = src.includes('?') ? '&' : '?';
@@ -24,7 +24,9 @@ const icons = {
   logo: `<svg viewBox="0 0 32 32" aria-hidden="true" fill="none"><path d="M4.8 14.7 16 4.8l11.2 9.9" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.6 13.2V27h16.8V13.2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M12.8 27v-6.4h6.4V27" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   cart: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M3 4h2l2.3 10.5h10.9L20.5 7H6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="9" cy="19" r="1.3" fill="currentColor"/><circle cx="17.5" cy="19" r="1.3" fill="currentColor"/></svg>`,
   list: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M9 6h11M9 12h11M9 18h11" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="m3.5 6 1.3 1.3L7 5.1M3.5 12l1.3 1.3L7 11.1M3.5 18l1.3 1.3L7 17.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
-  checks: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="8" width="7.2" height="7.2" rx="1.6" stroke="currentColor" stroke-width="1.8"/><path d="m4.8 11.4 1.5 1.5 2.3-2.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><rect x="13.8" y="8" width="7.2" height="7.2" rx="1.6" stroke="currentColor" stroke-width="1.8"/></svg>`,
+  checks: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="3.3" width="7.2" height="7.2" rx="1.6" stroke="currentColor" stroke-width="1.8"/><path d="m4.8 6.7 1.5 1.5 2.3-2.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><rect x="3" y="13.5" width="7.2" height="7.2" rx="1.6" stroke="currentColor" stroke-width="1.8"/><path d="M14 7h7M14 17h7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  book: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M12 6.5C10 4.8 7.5 4 4 4v14c3.5 0 6 .8 8 2.5 2-1.7 4.5-2.5 8-2.5V4c-3.5 0-6 .8-8 2.5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 6.5V20" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
+  history: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4.2 12a7.8 7.8 0 1 0 2.2-5.4L4 9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 4v5h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 8v4.2l2.8 1.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   bell: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M18 9a6 6 0 1 0-12 0c0 6-2.2 7-2.2 7h16.4S18 15 18 9Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 20h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   calendar: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 3v4M16 3v4M3 10h18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   users: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="9" cy="8" r="3.2" stroke="currentColor" stroke-width="1.8"/><path d="M3 20c0-3.2 2.7-5.5 6-5.5s6 2.3 6 5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M15.5 5.3a3.2 3.2 0 0 1 0 5.9M17 14.8c2.4.5 4 2.4 4 5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
@@ -63,16 +65,15 @@ function appHeader(auth, active) {
         <nav class="main-nav" aria-label="Hauptnavigation">
           ${navLink('/einkauf', 'Einkauf', 'shopping', icons.cart, true)}
           ${navLink('/todos', 'To-dos', 'todos', icons.checks, true)}
-          ${navLink('/benachrichtigungen', 'Mitteilungen', 'notifications')}
-          ${navLink('/einstellungen', 'Einstellungen', 'settings')}
-          ${auth.isAdmin ? navLink('/admin/users', 'Benutzer', 'users') : ''}
-          ${auth.isAdmin ? navLink('/admin/sessions', 'Sitzungen', 'sessions') : ''}
+          ${navLink('/einkaeufe', 'Einkäufe', 'purchases', icons.book, true)}
+          ${navLink('/aenderungen', 'Änderungen', 'changes', icons.history, true)}
+          ${auth.isAdmin ? navLink('/admin/users', 'Admin', 'admin', icons.shield) : ''}
         </nav>
         <div class="account">
-          <span class="account-email" title="${escapeHtml(auth.email)}">${escapeHtml(auth.email)}</span>
-          <form method="post" action="/logout" class="inline-form">
-            <button type="submit" class="btn btn-ghost btn-small">Abmelden</button>
-          </form>
+          <a href="/einstellungen"
+             class="nav-link nav-link--icon account-settings${active === 'settings' ? ' is-active' : ''}"
+             aria-label="Einstellungen" title="Einstellungen"
+             ${active === 'settings' ? 'aria-current="page"' : ''}><span class="nav-icon">${icons.settings}</span></a>
         </div>
       </div>
     </header>`;
@@ -183,19 +184,6 @@ function shoppingSection() {
 
       <div id="shopping-active" class="item-list" aria-live="polite"></div>
       <p id="shopping-empty" class="empty-state" hidden>Die Liste ist leer. Was fehlt?</p>
-
-      <div id="shopping-done-wrap" class="done-block" hidden>
-        <div class="section-label">
-          <span>Erledigt <span id="shopping-done-count"></span></span>
-          <button type="button" id="clear-shopping" class="btn btn-ghost btn-small">Aufräumen</button>
-        </div>
-        <div id="shopping-done" class="item-list item-list--done"></div>
-      </div>
-
-      <details class="history" id="shopping-history-wrap" hidden>
-        <summary>Zuletzt gekauft</summary>
-        <ul id="shopping-history" class="history-list"></ul>
-      </details>
     </section>`;
 }
 
@@ -257,14 +245,18 @@ function renderApp({ auth, view = 'shopping', assistant = null }) {
         <span class="count-badge" id="${countId}" aria-label="${countLabel}">–</span>
       </header>
 
+      ${
+        shopping
+          ? `<div class="list-actions">
+               ${assistant?.enabled ? `<button type="button" class="btn btn-secondary btn-small" id="shopping-prepare">${icons.sparkles}<span>Einkauf vorbereiten</span></button>` : ''}
+               <button type="button" class="btn btn-ghost btn-small" id="shopping-complete">Einkauf erledigt</button>
+             </div>`
+          : ''
+      }
+
       <div class="list-page">
         ${shopping ? shoppingSection() : todoSection()}
       </div>
-
-      <footer class="app-footer">
-        <span>${icons.lock} Eure Daten liegen in einer SQLite-Datei.</span>
-        <a href="https://haushalt.co3d.eu">haushalt.co3d.eu</a>
-      </footer>
     </main>
 
     ${composer(assistant, shopping)}`;
@@ -286,8 +278,28 @@ function renderSettings({ auth }) {
         <div>
           <p class="eyebrow">Dein Konto</p>
           <h1>Einstellungen</h1>
-          <p class="muted">Erinnerungszeit und angemeldete Geräte für ${escapeHtml(auth.email)}.</p>
+          <p class="muted">Profil, Erinnerungen, Geräte und Mitteilungen für ${escapeHtml(auth.email)}.</p>
         </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--green">${icons.users}</span>
+          <div class="card-title">
+            <h2>Name</h2>
+            <p>So spricht dich der Assistent an und so erscheinst du in den Änderungen.</p>
+          </div>
+        </div>
+
+        <form id="name-form" class="settings-form">
+          <label class="field field--name" for="name-input">
+            <span>Dein Name</span>
+            <input type="text" id="name-input" name="name" maxlength="120" autocomplete="given-name">
+          </label>
+          <div class="settings-actions">
+            <button type="submit" class="btn btn-primary" id="name-save">Speichern</button>
+          </div>
+        </form>
       </section>
 
       <section class="card">
@@ -326,11 +338,25 @@ function renderSettings({ auth }) {
         </div>
       </section>
 
-      <div class="admin-note">
-        <span>${icons.bell}</span>
-        <p>Benachrichtigungen richtest du pro Gerät unter
-        <a href="/benachrichtigungen">Mitteilungen</a> ein. Die Erinnerungszeit hier gilt für alle deine Geräte.</p>
-      </div>
+      ${notificationsSection()}
+
+      <section class="card account-actions">
+        <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--amber">${icons.lock}</span>
+          <div class="card-title">
+            <h2>Konto</h2>
+            <p>Abmelden gilt nur für dieses Gerät.</p>
+          </div>
+        </div>
+        <form method="post" action="/logout">
+          <button type="submit" class="btn btn-ghost">Abmelden</button>
+        </form>
+      </section>
+
+      <footer class="app-footer settings-footer">
+        <span>${icons.lock} Eure Daten liegen in einer SQLite-Datei.</span>
+        <a href="https://haushalt.co3d.eu">haushalt.co3d.eu</a>
+      </footer>
     </main>`;
 
   return layout({
@@ -339,7 +365,7 @@ function renderSettings({ auth }) {
     auth,
     active: 'settings',
     content,
-    scripts: ['/settings.js'],
+    scripts: ['/push-client.js', '/notifications.js', '/settings.js'],
   });
 }
 
@@ -393,22 +419,22 @@ function renderAdminSessions({ auth }) {
     title: 'Sitzungen · Haushalt',
     bodyClass: 'admin-page',
     auth,
-    active: 'sessions',
+    active: 'admin',
     content,
     scripts: ['/admin-sessions.js'],
   });
 }
 
-function renderNotifications({ auth }) {
-  const content = `
-    <main class="container narrow app-main notifications-main">
-      <section class="page-intro">
+function notificationsSection() {
+  return `
+    <section class="settings-section" id="mitteilungen" aria-label="Mitteilungen">
+      <div class="page-intro settings-subhead">
         <div>
-          <p class="eyebrow">Benachrichtigungen</p>
-          <h1>Erinnerungen einrichten</h1>
+          <p class="eyebrow">Mitteilungen</p>
+          <h2>Benachrichtigungen</h2>
           <p class="muted">Prüfe den Status, behebe Blockaden und schicke eine Testnachricht.</p>
         </div>
-      </section>
+      </div>
 
       <section class="status-card status-card--normal" id="status-card" aria-live="polite">
         <span class="status-icon" id="status-icon">${icons.bell}</span>
@@ -460,15 +486,58 @@ function renderNotifications({ auth }) {
         <h2>Wenn nichts ankommt</h2>
         <ul class="check-list" id="checklist"></ul>
       </section>
+    </section>`;
+}
+
+function renderPurchases({ auth }) {
+  const content = `
+    <main class="container narrow app-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">Geschichte</p>
+          <h1>Einkäufe</h1>
+          <p class="muted">Alle abgeschlossenen Einkäufe mit Markt, Preis und Artikeln.</p>
+        </div>
+      </section>
+
+      <div id="purchase-list" class="purchase-list" aria-live="polite">
+        <p class="empty-state">Einkäufe werden geladen …</p>
+      </div>
     </main>`;
 
   return layout({
-    title: 'Benachrichtigungen · Haushalt',
-    bodyClass: 'app-page notifications-page',
+    title: 'Einkäufe · Haushalt',
+    bodyClass: 'app-page purchases-page',
     auth,
-    active: 'notifications',
+    active: 'purchases',
     content,
-    scripts: ['/push-client.js', '/notifications.js'],
+    scripts: ['/purchases.js'],
+  });
+}
+
+function renderChanges({ auth }) {
+  const content = `
+    <main class="container narrow app-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">Einkaufsliste</p>
+          <h1>Änderungen</h1>
+          <p class="muted">Wer wann was geändert hat. Jede Änderung lässt sich zurücknehmen.</p>
+        </div>
+      </section>
+
+      <div id="change-list" class="change-list" aria-live="polite">
+        <p class="empty-state">Änderungen werden geladen …</p>
+      </div>
+    </main>`;
+
+  return layout({
+    title: 'Änderungen · Haushalt',
+    bodyClass: 'app-page changes-page',
+    auth,
+    active: 'changes',
+    content,
+    scripts: ['/changes.js'],
   });
 }
 
@@ -481,6 +550,7 @@ function renderAdmin({ auth }) {
           <h1>Benutzer & Freigaben</h1>
           <p class="muted">Nur Adressen auf dieser Liste können sich anmelden.</p>
         </div>
+        <a class="btn btn-secondary" href="/admin/sessions">Sitzungen</a>
       </section>
 
       <section class="card">
@@ -525,7 +595,7 @@ function renderAdmin({ auth }) {
     title: 'Benutzer · Haushalt',
     bodyClass: 'admin-page',
     auth,
-    active: 'users',
+    active: 'admin',
     content,
     scripts: ['/admin.js'],
   });
@@ -570,7 +640,8 @@ module.exports = {
   icons,
   renderLogin,
   renderApp,
-  renderNotifications,
+  renderPurchases,
+  renderChanges,
   renderAdmin,
   renderAdminSessions,
   renderSettings,

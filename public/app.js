@@ -3,6 +3,7 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
   const TRASH_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+  const DRAG_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M8 7h.01M8 12h.01M8 17h.01M16 7h.01M16 12h.01M16 17h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>`;
 
   const state = {
     shopping: null,
@@ -82,114 +83,198 @@
     return { label: formatDate(value), tone: 'normal' };
   }
 
-  function deleteButton(label, handler) {
-    const button = el('button', 'icon-btn');
+  function iconButton(label, html, handler, className = 'icon-btn') {
+    const button = el('button', className);
     button.type = 'button';
     button.title = label;
     button.setAttribute('aria-label', label);
-    button.innerHTML = TRASH_ICON;
+    button.innerHTML = html;
     button.addEventListener('click', handler);
     return button;
   }
 
+  function deleteButton(label, handler) {
+    return iconButton(label, TRASH_ICON, handler);
+  }
+
+  function dragHandle() {
+    return iconButton('Verschieben', DRAG_ICON, () => {}, 'icon-btn drag-handle');
+  }
+
+  // Pointer-based so the same handle works with a mouse and with a finger. The
+  // handle owns touch-action: none, the surrounding page keeps scrolling.
+  function makeSortable(container, onReorder) {
+    if (!container) return;
+
+    container.addEventListener('pointerdown', (event) => {
+      const handle = event.target.closest('.drag-handle');
+      if (!handle) return;
+      const row = handle.closest('.item');
+      if (!row || row.parentElement !== container) return;
+
+      event.preventDefault();
+      const startOrder = [...container.querySelectorAll('.item')].map((node) => node.dataset.id);
+      row.classList.add('is-dragging');
+
+      const move = (moveEvent) => {
+        const target = document
+          .elementFromPoint(moveEvent.clientX, moveEvent.clientY)
+          ?.closest('.item');
+        if (!target || target.parentElement !== container || target === row) return;
+        const rect = target.getBoundingClientRect();
+        if (moveEvent.clientY > rect.top + rect.height / 2) target.after(row);
+        else target.before(row);
+      };
+
+      const end = () => {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', end);
+        document.removeEventListener('pointercancel', end);
+        row.classList.remove('is-dragging');
+        const ids = [...container.querySelectorAll('.item')].map((node) => Number(node.dataset.id));
+        if (ids.join(',') !== startOrder.join(',')) onReorder(ids);
+      };
+
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', end);
+      document.addEventListener('pointercancel', end);
+    });
+  }
+
   // ------------------------------------------------------------- shopping
+
+  function openModal({ title, text, content, actions }) {
+    const backdrop = el('div', 'modal-backdrop');
+    const modal = el('div', 'modal modal--form');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-label', title);
+    modal.append(el('h2', '', title));
+    if (text) modal.append(el('p', 'muted', text));
+    if (content) modal.append(content);
+    const actionRow = el('div', 'modal-actions');
+    for (const action of actions) actionRow.append(action);
+    modal.append(actionRow);
+    backdrop.append(modal);
+
+    const close = () => {
+      backdrop.remove();
+      document.body.classList.remove('modal-open');
+      document.removeEventListener('keydown', onKey);
+    };
+    const onKey = (event) => {
+      if (event.key === 'Escape') close();
+    };
+    backdrop.addEventListener('click', (event) => {
+      if (event.target === backdrop) close();
+    });
+    document.addEventListener('keydown', onKey);
+    document.body.classList.add('modal-open');
+    document.body.append(backdrop);
+    return { modal, close };
+  }
 
   function renderShopping() {
     const data = state.shopping;
-    if (!data || !$('#shopping-active')) return;
-
     const activeEl = $('#shopping-active');
-    const doneEl = $('#shopping-done');
-    const doneWrap = $('#shopping-done-wrap');
+    if (!data || !activeEl) return;
+
     const emptyEl = $('#shopping-empty');
     const countEl = $('#shopping-count');
     const suggestionsEl = $('#shopping-suggestions');
-    const historyWrap = $('#shopping-history-wrap');
-    const historyEl = $('#shopping-history');
 
     activeEl.replaceChildren();
-    doneEl.replaceChildren();
-    countEl.textContent = String(data.active.length);
+    const openCount = data.entries.filter(
+      (entry) => entry.type === 'item' && !entry.checked_at,
+    ).length;
+    countEl.textContent = String(openCount);
 
-    for (const item of data.active) {
-      const row = el('div', 'item');
-      const label = el('label', 'check');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.setAttribute('aria-label', `${item.name} abhaken`);
-      checkbox.addEventListener('change', async () => {
-        checkbox.disabled = true;
-        try {
-          await api(`/api/shopping/${item.id}`, { method: 'PATCH', body: { purchased: true } });
-          await loadShopping();
-          toast(`„${item.name}“ abgehakt.`, 'success');
-        } catch (error) {
-          checkbox.checked = false;
-          checkbox.disabled = false;
-          toast(error.message, 'error');
-        }
-      });
-      label.append(checkbox);
-      row.append(label, el('span', 'item-name', item.name));
-      row.append(
-        deleteButton(`„${item.name}“ löschen`, async () => {
-          if (!window.confirm(`„${item.name}“ löschen?`)) return;
-          try {
-            await api(`/api/shopping/${item.id}`, { method: 'DELETE' });
-            await loadShopping();
-            toast('Artikel gelöscht.', 'success');
-          } catch (error) {
-            toast(error.message, 'error');
-          }
-        }),
+    for (const entry of data.entries) {
+      const delimiter = entry.type === 'delimiter';
+      const checked = Boolean(entry.checked_at);
+      const row = el(
+        'div',
+        `item${delimiter ? ' item--delimiter' : ''}${checked ? ' item--done' : ''}`,
       );
-      activeEl.append(row);
-    }
+      row.dataset.id = String(entry.id);
+      row.append(dragHandle());
 
-    emptyEl.hidden = data.active.length !== 0;
-
-    if (data.completed.length > 0) {
-      doneWrap.hidden = false;
-      $('#shopping-done-count').textContent = `(${data.completed.length})`;
-      for (const item of data.completed) {
-        const row = el('div', 'item item--done');
+      if (!delimiter) {
         const label = el('label', 'check');
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
-        checkbox.checked = true;
-        checkbox.setAttribute('aria-label', `${item.name} wieder auf die Liste setzen`);
+        checkbox.checked = checked;
+        checkbox.setAttribute(
+          'aria-label',
+          checked ? `${entry.name} wieder öffnen` : `${entry.name} abhaken`,
+        );
         checkbox.addEventListener('change', async () => {
           checkbox.disabled = true;
           try {
-            await api(`/api/shopping/${item.id}`, { method: 'PATCH', body: { purchased: false } });
+            await api(`/api/shopping/${entry.id}`, {
+              method: 'PATCH',
+              body: { checked: checkbox.checked },
+            });
             await loadShopping();
-            toast(`„${item.name}“ ist wieder offen.`, 'success');
+            toast(
+              checkbox.checked ? `„${entry.name}“ abgehakt.` : `„${entry.name}“ ist wieder offen.`,
+              'success',
+            );
           } catch (error) {
-            checkbox.checked = true;
+            checkbox.checked = checked;
             checkbox.disabled = false;
             toast(error.message, 'error');
           }
         });
         label.append(checkbox);
-        row.append(label, el('span', 'item-name', item.name));
-        if (item.purchased_on) row.append(el('span', 'item-date', formatDate(item.purchased_on)));
-        row.append(
-          deleteButton(`„${item.name}“ löschen`, async () => {
-            if (!window.confirm(`„${item.name}“ löschen?`)) return;
-            try {
-              await api(`/api/shopping/${item.id}`, { method: 'DELETE' });
-              await loadShopping();
-              toast('Artikel gelöscht.', 'success');
-            } catch (error) {
-              toast(error.message, 'error');
-            }
-          }),
-        );
-        doneEl.append(row);
+        row.append(label);
       }
-    } else {
-      doneWrap.hidden = true;
+
+      row.append(el('span', 'item-name', entry.name));
+
+      const toggle = el(
+        'button',
+        `item-toggle${delimiter ? ' is-active' : ''}`,
+        '#',
+      );
+      toggle.type = 'button';
+      toggle.title = delimiter ? 'Als Artikel' : 'Als Abschnitt';
+      toggle.setAttribute(
+        'aria-label',
+        delimiter ? `„${entry.name}“ als Artikel` : `„${entry.name}“ als Abschnitt`,
+      );
+      toggle.addEventListener('click', async () => {
+        toggle.disabled = true;
+        try {
+          await api(`/api/shopping/${entry.id}`, {
+            method: 'PATCH',
+            body: { type: delimiter ? 'item' : 'delimiter' },
+          });
+          await loadShopping();
+        } catch (error) {
+          toggle.disabled = false;
+          toast(error.message, 'error');
+        }
+      });
+      row.append(toggle);
+
+      row.append(
+        deleteButton(`„${entry.name}“ löschen`, async () => {
+          if (!window.confirm(`„${entry.name}“ löschen?`)) return;
+          try {
+            await api(`/api/shopping/${entry.id}`, { method: 'DELETE' });
+            await loadShopping();
+            toast('Eintrag gelöscht.', 'success');
+          } catch (error) {
+            toast(error.message, 'error');
+          }
+        }),
+      );
+
+      activeEl.append(row);
     }
+
+    emptyEl.hidden = data.entries.length !== 0;
 
     suggestionsEl.replaceChildren();
     for (const name of data.suggestions) {
@@ -197,23 +282,256 @@
       option.value = name;
       suggestionsEl.append(option);
     }
-
-    if (data.history.length > 0) {
-      historyWrap.hidden = false;
-      historyEl.replaceChildren();
-      for (const entry of data.history) {
-        const row = document.createElement('li');
-        row.append(el('span', '', entry.name), el('time', '', formatDate(entry.purchased_on)));
-        historyEl.append(row);
-      }
-    } else {
-      historyWrap.hidden = true;
-    }
   }
 
   async function loadShopping() {
     state.shopping = await api('/api/shopping');
     renderShopping();
+  }
+
+  async function reorderShopping(ids) {
+    try {
+      const result = await api('/api/shopping/reorder', { method: 'POST', body: { ids } });
+      state.shopping = { ...state.shopping, entries: result.entries };
+      renderShopping();
+    } catch (error) {
+      toast(error.message, 'error');
+      await loadShopping();
+    }
+  }
+
+  function openCompleteShopping() {
+    const data = state.shopping;
+    if (!data) return;
+    const checked = data.entries.filter(
+      (entry) => entry.type === 'item' && entry.checked_at,
+    );
+    if (checked.length === 0) {
+      toast('Hake zuerst die gekauften Artikel ab.', 'info');
+      return;
+    }
+
+    const form = document.createElement('form');
+    form.className = 'modal-form';
+    form.id = 'complete-form';
+
+    const dateLabel = el('label', 'field');
+    dateLabel.append(el('span', '', 'Datum'));
+    const dateInput = document.createElement('input');
+    dateInput.type = 'date';
+    dateInput.name = 'purchased_on';
+    dateInput.value = data.today;
+    dateInput.required = true;
+    dateLabel.append(dateInput);
+    form.append(dateLabel);
+
+    const marketField = el('fieldset', 'market-field');
+    marketField.append(el('legend', '', 'Markt'));
+    const markets = [...new Set([...data.markets, 'woanders'])];
+    const radioName = `market-${Date.now()}`;
+    let otherInput = null;
+
+    for (const market of markets) {
+      const option = el('label', 'market-option');
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = radioName;
+      radio.value = market;
+      radio.checked = market === markets[0];
+      option.append(radio, el('span', '', market === 'woanders' ? 'woanders' : market));
+      marketField.append(option);
+
+      if (market === 'woanders') {
+        otherInput = document.createElement('input');
+        otherInput.type = 'text';
+        otherInput.name = 'market_other';
+        otherInput.placeholder = 'Welcher Markt?';
+        otherInput.hidden = !radio.checked;
+        otherInput.maxLength = 120;
+        marketField.append(otherInput);
+        radio.addEventListener('change', () => {
+          otherInput.hidden = !radio.checked;
+          if (radio.checked) otherInput.focus();
+        });
+      } else {
+        radio.addEventListener('change', () => {
+          if (otherInput) otherInput.hidden = true;
+        });
+      }
+    }
+    form.append(marketField);
+
+    const priceLabel = el('label', 'field');
+    priceLabel.append(el('span', '', 'Gesamtpreis (optional)'));
+    const priceInput = document.createElement('input');
+    priceInput.type = 'text';
+    priceInput.name = 'total_price';
+    priceInput.inputMode = 'decimal';
+    priceInput.placeholder = 'z. B. 42,80';
+    priceLabel.append(priceInput);
+    form.append(priceLabel);
+
+    const cancel = el('button', 'btn btn-ghost', 'Abbrechen');
+    cancel.type = 'button';
+    const submit = el('button', 'btn btn-primary', 'Einkauf abschließen');
+    submit.type = 'submit';
+    submit.setAttribute('form', form.id);
+
+    const { close } = openModal({
+      title: 'Einkauf erledigt',
+      text: `${checked.length} abgehakte Artikel wandern in die Einkäufe.`,
+      content: form,
+      actions: [cancel, submit],
+    });
+    cancel.addEventListener('click', close);
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const selected = form.querySelector(`input[name="${radioName}"]:checked`)?.value;
+      const market =
+        selected === 'woanders' ? otherInput?.value.trim() : selected;
+      if (!market) {
+        toast('Bitte gib einen Markt an.', 'error');
+        otherInput?.focus();
+        return;
+      }
+
+      const rawPrice = priceInput.value.trim();
+      const cents = rawPrice ? Math.round(Number(rawPrice.replace(',', '.')) * 100) : null;
+      if (cents !== null && (!Number.isInteger(cents) || cents < 0)) {
+        toast('Bitte gib einen gültigen Preis an.', 'error');
+        return;
+      }
+
+      submit.disabled = true;
+      try {
+        await api('/api/shopping/complete', {
+          method: 'POST',
+          body: {
+            purchased_on: dateInput.value,
+            market,
+            total_price_cents: cents,
+          },
+        });
+        close();
+        await loadShopping();
+        toast('Einkauf gespeichert.', 'success');
+      } catch (error) {
+        submit.disabled = false;
+        toast(error.message, 'error');
+      }
+    });
+  }
+
+  function openPrepareShopping() {
+    if (!state.shopping) return;
+
+    const loading = el('p', 'assistant-reply', 'Fällige Artikel werden geprüft …');
+    const { modal, close } = openModal({
+      title: 'Einkauf vorbereiten',
+      text: 'Schritt 1: Was ist nach eurem Verlauf wieder fällig?',
+      content: loading,
+      actions: [],
+    });
+    modal.querySelector('.modal-actions')?.remove();
+
+    async function applySections(names, trigger) {
+      if (trigger) {
+        trigger.disabled = true;
+        trigger.textContent = 'Sortiere …';
+      }
+      try {
+        const applied = await api('/api/shopping/prepare/apply', {
+          method: 'POST',
+          body: { names },
+        });
+        close();
+        await loadShopping();
+        toast(
+          applied.sections?.length
+            ? `In ${applied.sections.length} Bereiche sortiert.`
+            : 'Einkauf vorbereitet.',
+          'success',
+        );
+      } catch (error) {
+        if (trigger) {
+          trigger.disabled = false;
+          trigger.textContent = 'Weiter';
+        }
+        throw error;
+      }
+    }
+
+    api('/api/shopping/prepare', { method: 'POST' })
+      .then((result) => {
+        loading.remove();
+        const items = result.items || [];
+        if (items.length === 0) {
+          // Nothing is due, but sorting the current list by market area is still
+          // useful. Skip step 1 without a dead end.
+          const intro = modal.querySelector('p.muted');
+          if (intro) intro.textContent = 'Schritt 2: Die Liste wird nach Bereichen sortiert …';
+          const note = el('p', 'assistant-reply', 'Einen Moment …');
+          modal.append(note);
+
+          applySections([], null).catch((error) => {
+            note.textContent = error.message;
+            const ok = el('button', 'btn btn-primary', 'Schließen');
+            ok.type = 'button';
+            ok.addEventListener('click', close);
+            const actions = el('div', 'modal-actions');
+            actions.append(ok);
+            modal.append(actions);
+          });
+          return;
+        }
+
+        const list = el('div', 'proposal-list');
+        const controls = [];
+        for (const item of items) {
+          const row = el('label', 'proposal-item');
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = true;
+          row.append(
+            checkbox,
+            el('span', 'proposal-name', item.name),
+            el(
+              'span',
+              'proposal-meta',
+              `alle ~${item.averageIntervalDays} Tage · zuletzt ${formatDate(item.lastPurchasedOn)}`,
+            ),
+          );
+          list.append(row);
+          controls.push({ item, checkbox });
+        }
+        modal.append(list);
+
+        const cancel = el('button', 'btn btn-ghost', 'Abbrechen');
+        cancel.type = 'button';
+        cancel.addEventListener('click', close);
+        const next = el('button', 'btn btn-primary', 'Weiter');
+        next.type = 'button';
+        const actions = el('div', 'modal-actions');
+        actions.append(cancel, next);
+        modal.append(actions);
+
+        next.addEventListener('click', () => {
+          const names = controls
+            .filter((control) => control.checkbox.checked)
+            .map((control) => control.item.name);
+          applySections(names, next).catch((error) => toast(error.message, 'error'));
+        });
+      })
+      .catch((error) => {
+        loading.textContent = error.message;
+        const ok = el('button', 'btn btn-primary', 'Schließen');
+        ok.type = 'button';
+        ok.addEventListener('click', close);
+        const actions = el('div', 'modal-actions');
+        actions.append(ok);
+        modal.append(actions);
+      });
   }
 
   // ----------------------------------------------------------------- todos
@@ -234,6 +552,9 @@
 
     const renderRow = (todo, completed) => {
       const row = el('div', `item todo-item${completed ? ' item--done' : ''}`);
+      row.dataset.id = String(todo.id);
+      if (!completed) row.append(dragHandle());
+
       const label = el('label', 'check');
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
@@ -355,6 +676,21 @@
     renderTodos();
   }
 
+  async function reorderTodos(ids) {
+    try {
+      const result = await api('/api/todos/reorder', { method: 'POST', body: { ids } });
+      state.todos = {
+        ...state.todos,
+        open: result.todos.filter((todo) => todo.completed_at === null),
+        completed: result.todos.filter((todo) => todo.completed_at !== null),
+      };
+      renderTodos();
+    } catch (error) {
+      toast(error.message, 'error');
+      await loadTodos();
+    }
+  }
+
   async function loadAll() {
     const jobs = [];
     if (hasShopping) jobs.push(loadShopping());
@@ -364,18 +700,8 @@
 
   // ---------------------------------------------------------------- actions
 
-  $('#clear-shopping')?.addEventListener('click', async () => {
-    if (!window.confirm('Erledigte Artikel von der Liste entfernen? Der Kaufverlauf bleibt erhalten.')) {
-      return;
-    }
-    try {
-      await api('/api/shopping/clear', { method: 'POST' });
-      await loadShopping();
-      toast('Einkaufsliste aufgeräumt.', 'success');
-    } catch (error) {
-      toast(error.message, 'error');
-    }
-  });
+  $('#shopping-complete')?.addEventListener('click', openCompleteShopping);
+  $('#shopping-prepare')?.addEventListener('click', openPrepareShopping);
 
   $('#clear-todos')?.addEventListener('click', async () => {
     if (!window.confirm('Erledigte To-dos entfernen? Der Verlauf bleibt erhalten.')) return;
@@ -403,111 +729,22 @@
     }
   }
 
-  function renderAssistantProposal(proposal) {
+  function renderAssistantResult(result) {
     if (!assistantProposal) return;
     assistantProposal.replaceChildren();
-    if (!proposal) {
-      assistantProposal.hidden = true;
-      return;
-    }
     assistantProposal.hidden = false;
-
-    if (proposal.reply) {
-      assistantProposal.append(el('p', 'assistant-reply', proposal.reply));
-    }
-
-    const controls = [];
-    const list = el('div', 'proposal-list');
-
-    for (const item of proposal.shopping || []) {
-      const row = el('label', 'proposal-item');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.checked = true;
-      checkbox.setAttribute('aria-label', `${item.name} übernehmen`);
-      row.append(checkbox, el('span', 'proposal-name', item.name));
-      row.append(
-        el(
-          'span',
-          `proposal-meta proposal-meta--${item.source === 'history' ? 'history' : 'new'}`,
-          item.source === 'history' ? `${item.count}× gekauft` : 'neu',
-        ),
-      );
-      list.append(row);
-      controls.push({ kind: 'shopping', item, checkbox });
-    }
-
-    for (const todo of proposal.todos || []) {
-      const row = el('label', 'proposal-item');
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.checked = true;
-      checkbox.setAttribute('aria-label', `${todo.title} übernehmen`);
-      row.append(checkbox, el('span', 'proposal-name', todo.title));
-      row.append(
-        el('span', 'proposal-meta', todo.due_date ? formatDate(todo.due_date) : 'To-do'),
-      );
-      list.append(row);
-      controls.push({ kind: 'todo', item: todo, checkbox });
-    }
-
-    if (controls.length > 0) assistantProposal.append(list);
+    assistantProposal.append(el('p', 'assistant-reply', result.reply || 'Erledigt.'));
 
     const actions = el('div', 'assistant-actions');
-
-    if (controls.length > 0) {
-      const apply = el('button', 'btn btn-primary btn-small', 'Übernehmen');
-      apply.type = 'button';
-      apply.addEventListener('click', async () => {
-        const shopping = controls
-          .filter((control) => control.kind === 'shopping' && control.checkbox.checked)
-          .map((control) => ({ name: control.item.name, source: control.item.source }));
-        const todos = controls
-          .filter((control) => control.kind === 'todo' && control.checkbox.checked)
-          .map((control) => ({
-            title: control.item.title,
-            due_date: control.item.due_date,
-          }));
-
-        if (shopping.length === 0 && todos.length === 0) {
-          toast('Nichts ausgewählt.', 'info');
-          return;
-        }
-
-        apply.disabled = true;
-        try {
-          const result = await api('/api/assistant/apply', {
-            method: 'POST',
-            body: { shopping, todos },
-          });
-          await loadAll();
-          const applied =
-            (result.applied?.shopping?.length || 0) + (result.applied?.todos?.length || 0);
-          toast(
-            applied > 0 ? `${applied} übernommen.` : 'Nichts Neues hinzugefügt.',
-            applied > 0 ? 'success' : 'info',
-          );
-          assistantProposal.hidden = true;
-          assistantProposal.replaceChildren();
-          if (composerText) {
-            composerText.value = '';
-            composerText.focus();
-          }
-        } catch (error) {
-          apply.disabled = false;
-          toast(error.message, 'error');
-        }
-      });
-      actions.append(apply);
-    }
-
-    const dismiss = el('button', 'btn btn-ghost btn-small', 'Verwerfen');
+    const changes = el('a', 'btn btn-secondary btn-small', 'Änderungen ansehen');
+    changes.href = '/aenderungen';
+    const dismiss = el('button', 'btn btn-ghost btn-small', 'Schließen');
     dismiss.type = 'button';
     dismiss.addEventListener('click', () => {
       assistantProposal.hidden = true;
       assistantProposal.replaceChildren();
     });
-    actions.append(dismiss);
+    actions.append(changes, dismiss);
     assistantProposal.append(actions);
   }
 
@@ -521,7 +758,9 @@
 
     try {
       const result = await api('/api/assistant', { method: 'POST', body: { text } });
-      renderAssistantProposal(result.proposal);
+      await loadAll();
+      renderAssistantResult(result);
+      if (composerText) composerText.value = '';
     } catch (error) {
       assistantProposal.hidden = true;
       assistantProposal.replaceChildren();
@@ -579,10 +818,13 @@
   }
 
   // Register the service worker for offline/PWA support. Notification
-  // permission is handled on the dedicated /benachrichtigungen page.
+  // permission is handled on the settings page.
   if (window.HaushaltPush) {
     window.HaushaltPush.register().catch(() => {});
   }
+
+  if (hasShopping) makeSortable($('#shopping-active'), reorderShopping);
+  if (hasTodos) makeSortable($('#todo-active'), reorderTodos);
 
   loadAll().catch((error) => toast(error.message, 'error'));
 
@@ -592,6 +834,7 @@
     const active = document.activeElement;
     if (active && ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(active.tagName)) return;
     if (document.querySelector('.date-editor:not([hidden])')) return;
+    if (document.querySelector('.modal-backdrop')) return;
     loadAll().catch(() => {});
   }, 45_000);
 

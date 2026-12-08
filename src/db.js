@@ -7,10 +7,13 @@ const {
   nowIso,
   sha256,
   normalizeEmail,
+  normalizeName,
+  nameKey,
   localDate,
 } = require('./util');
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
+const SNAPSHOT_LIMIT = 50;
 const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
 
 class Store {
@@ -39,6 +42,11 @@ class Store {
     this.db.exec(schemaSql);
     this.#ensureColumn('login_tokens', 'user_agent', 'TEXT');
     this.#ensureColumn('login_tokens', 'ip', 'TEXT');
+    this.#ensureColumn('users', 'name', 'TEXT');
+    this.#ensureColumn('todos', 'position', 'REAL NOT NULL DEFAULT 0');
+
+    this.#positionExistingTodos();
+    this.#migrateLegacyShopping(logger);
 
     if (isNew) {
       const { count } = this.db.prepare('SELECT COUNT(*) AS count FROM users').get();
@@ -83,6 +91,100 @@ class Store {
     }
   }
 
+  #positionExistingTodos() {
+    if (this.getMeta('todos_positioned_v3') === '1') return;
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM todos
+         ORDER BY (completed_at IS NOT NULL) ASC,
+                  (due_date IS NULL) ASC,
+                  due_date ASC,
+                  created_at DESC,
+                  id ASC`,
+      )
+      .all();
+    const update = this.db.prepare('UPDATE todos SET position = ? WHERE id = ?');
+    this.#tx(() => {
+      rows.forEach((row, index) => update.run(index, row.id));
+      this.setMeta('todos_positioned_v3', '1');
+    });
+  }
+
+  #migrateLegacyShopping(logger) {
+    if (this.getMeta('shopping_migrated_v3') === '1') return;
+
+    const hasOldItems = Boolean(
+      this.db
+        .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'shopping_items'")
+        .get(),
+    );
+    const hasOldHistory = Boolean(
+      this.db
+        .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'shopping_history'")
+        .get(),
+    );
+
+    this.#tx(() => {
+      const listCount = this.db.prepare('SELECT COUNT(*) AS count FROM list_entries').get().count;
+      if (hasOldItems && listCount === 0) {
+        // Purchased rows from the old list already exist (or do not) in the
+        // history. They must not also become checked live entries, otherwise
+        // the next "Einkauf erledigt" would record them a second time.
+        const rows = this.db
+          .prepare(
+            `SELECT name
+             FROM shopping_items
+             WHERE purchased_at IS NULL
+             ORDER BY created_at DESC, id DESC`,
+          )
+          .all();
+        const insert = this.db.prepare(
+          `INSERT INTO list_entries (type, name, position, checked_at)
+           VALUES ('item', ?, ?, NULL)`,
+        );
+        rows.forEach((row, index) => {
+          insert.run(normalizeName(row.name) || row.name, index);
+        });
+      }
+
+      const purchaseCount = this.db.prepare('SELECT COUNT(*) AS count FROM purchases').get().count;
+      if (hasOldHistory && purchaseCount === 0) {
+        const rows = this.db
+          .prepare(
+            `SELECT name, purchased_on
+             FROM shopping_history
+             WHERE purchased_on IS NOT NULL
+             ORDER BY purchased_on ASC, purchased_at ASC, id ASC`,
+          )
+          .all();
+        const byDay = new Map();
+        for (const row of rows) {
+          const name = normalizeName(row.name);
+          if (!name) continue;
+          if (!byDay.has(row.purchased_on)) byDay.set(row.purchased_on, []);
+          byDay.get(row.purchased_on).push(name);
+        }
+
+        const insertPurchase = this.db.prepare(
+          'INSERT INTO purchases (purchased_on, market, total_price_cents) VALUES (?, ?, NULL)',
+        );
+        const insertItem = this.db.prepare(
+          'INSERT INTO purchase_items (purchase_id, name, price_cents) VALUES (?, ?, NULL)',
+        );
+        for (const [day, names] of byDay) {
+          const purchaseId = Number(insertPurchase.run(day, '').lastInsertRowid);
+          for (const name of names) insertItem.run(purchaseId, name);
+        }
+      }
+
+      this.setMeta('shopping_migrated_v3', '1');
+    });
+
+    if (hasOldItems || hasOldHistory) {
+      logger.info?.('[db] Einkaufsdaten auf Listen-Einträge und Einkäufe migriert.');
+    }
+  }
+
   getMeta(key) {
     const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key);
     return row ? row.value : null;
@@ -101,23 +203,40 @@ class Store {
 
   listUsers() {
     return this.db
-      .prepare('SELECT id, email, is_admin, created_at FROM users ORDER BY is_admin DESC, email ASC')
+      .prepare(
+        'SELECT id, email, name, is_admin, created_at FROM users ORDER BY is_admin DESC, email ASC',
+      )
       .all()
       .map((row) => ({ ...row, is_admin: Boolean(row.is_admin) }));
   }
 
   getUserById(id) {
     const row = this.db
-      .prepare('SELECT id, email, is_admin, created_at FROM users WHERE id = ?')
+      .prepare('SELECT id, email, name, is_admin, created_at FROM users WHERE id = ?')
       .get(id);
     return row ? { ...row, is_admin: Boolean(row.is_admin) } : null;
   }
 
   findUserByEmail(email) {
     const row = this.db
-      .prepare('SELECT id, email, is_admin, created_at FROM users WHERE email = ? COLLATE NOCASE')
+      .prepare(
+        'SELECT id, email, name, is_admin, created_at FROM users WHERE email = ? COLLATE NOCASE',
+      )
       .get(normalizeEmail(email));
     return row ? { ...row, is_admin: Boolean(row.is_admin) } : null;
+  }
+
+  setUserName(email, name) {
+    const cleaned = normalizeName(name);
+    this.db
+      .prepare('UPDATE users SET name = ? WHERE email = ? COLLATE NOCASE')
+      .run(cleaned || null, normalizeEmail(email));
+    return this.findUserByEmail(email);
+  }
+
+  getUserName(email) {
+    const user = this.findUserByEmail(email);
+    return user?.name || normalizeEmail(email);
   }
 
   countAdmins() {
@@ -332,120 +451,402 @@ class Store {
 
   // ---------------------------------------------------------------- shopping
 
-  listShoppingItems() {
+  #listShoppingEntriesUnlocked() {
     return this.db
       .prepare(
-        `SELECT id, name, created_by, created_at, purchased_at, purchased_by, purchased_on
-         FROM shopping_items
-         ORDER BY (purchased_at IS NOT NULL) ASC, created_at DESC`,
+        `SELECT id, type, name, position, checked_at
+         FROM list_entries
+         ORDER BY position ASC, id ASC`,
       )
       .all();
   }
 
-  getShoppingItem(id) {
+  #insertShoppingEntryUnlocked(name, position) {
+    const result = this.db
+      .prepare(
+        `INSERT INTO list_entries (type, name, position)
+         VALUES ('item', ?, ?)`,
+      )
+      .run(name, position);
+    return Number(result.lastInsertRowid);
+  }
+
+  // Every list write stores the state before that write. This is a small undo
+  // stack, not an audit log, so pruning here keeps the write and its snapshot
+  // in one transaction.
+  #snapshotShopping(actor, source) {
+    const state = JSON.stringify(this.#listShoppingEntriesUnlocked());
+    this.db
+      .prepare(
+        `INSERT INTO list_snapshots (snapshotted_at, actor, source, state_json)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(nowIso(), normalizeEmail(actor), source === 'ai' ? 'ai' : 'user', state);
+    this.db
+      .prepare(
+        `DELETE FROM list_snapshots
+         WHERE id NOT IN (
+           SELECT id FROM list_snapshots ORDER BY id DESC LIMIT ?
+         )`,
+      )
+      .run(SNAPSHOT_LIMIT);
+  }
+
+  #writeShopping(actor, source, callback) {
+    return this.#tx(() => {
+      this.#snapshotShopping(actor, source);
+      return callback();
+    });
+  }
+
+  #removeEmptyDelimitersUnlocked() {
+    const rows = this.#listShoppingEntriesUnlocked();
+    const kept = [];
+    const remove = this.db.prepare('DELETE FROM list_entries WHERE id = ?');
+    const reposition = this.db.prepare('UPDATE list_entries SET position = ? WHERE id = ?');
+
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index];
+      if (row.type === 'delimiter') {
+        let hasItem = false;
+        for (let lookahead = index + 1; lookahead < rows.length; lookahead += 1) {
+          if (rows[lookahead].type === 'delimiter') break;
+          if (rows[lookahead].type === 'item') {
+            hasItem = true;
+            break;
+          }
+        }
+        if (!hasItem) {
+          remove.run(row.id);
+          continue;
+        }
+      }
+      kept.push(row);
+    }
+
+    kept.forEach((row, index) => reposition.run(index, row.id));
+  }
+
+  listShoppingEntries() {
+    return this.#listShoppingEntriesUnlocked();
+  }
+
+  getShoppingEntry(id) {
     return (
       this.db
         .prepare(
-          `SELECT id, name, created_by, created_at, purchased_at, purchased_by, purchased_on
-           FROM shopping_items WHERE id = ?`,
+          `SELECT id, type, name, position, checked_at
+           FROM list_entries WHERE id = ?`,
         )
         .get(id) || null
     );
   }
 
-  findActiveShoppingItemByName(name) {
-    return (
-      this.db
-        .prepare(
-          `SELECT id, name, created_by, created_at, purchased_at, purchased_by, purchased_on
-           FROM shopping_items
-           WHERE purchased_at IS NULL AND name = ? COLLATE NOCASE
-           LIMIT 1`,
-        )
-        .get(String(name)) || null
-    );
-  }
+  addShoppingEntry({ name, email, source = 'user' }) {
+    const cleaned = normalizeName(name);
+    if (!cleaned) return { entry: null, created: false };
 
-  addShoppingItem({ name, email }) {
-    const existing = this.findActiveShoppingItemByName(name);
-    if (existing) return { item: existing, created: false };
-
-    const result = this.db
+    // A checked entry still occupies its place in the list. Only an open entry
+    // counts as a duplicate, matching the old "two open rows would be noise"
+    // rule while keeping a second purchase of the same name possible.
+    const existing = this.db
       .prepare(
-        `INSERT INTO shopping_items (name, created_by, created_at)
-         VALUES (?, ?, ?)`,
+        `SELECT id, type, name, position, checked_at
+         FROM list_entries
+         WHERE type = 'item' AND checked_at IS NULL AND name = ? COLLATE NOCASE
+         LIMIT 1`,
       )
-      .run(name, normalizeEmail(email), nowIso());
-    return { item: this.getShoppingItem(Number(result.lastInsertRowid)), created: true };
-  }
+      .get(cleaned);
+    if (existing) return { entry: existing, created: false };
 
-  setShoppingPurchased({ id, purchased, email, timezone }) {
-    return this.#tx(() => {
-      const item = this.getShoppingItem(id);
-      if (!item) return null;
-
-      if (purchased && item.purchased_at === null) {
-        const now = new Date();
-        const stamp = nowIso(now);
-        const day = localDate(timezone, now);
-        this.db
-          .prepare(
-            `UPDATE shopping_items
-             SET purchased_at = ?, purchased_by = ?, purchased_on = ?
-             WHERE id = ?`,
-          )
-          .run(stamp, normalizeEmail(email), day, id);
-        this.db
-          .prepare(
-            `INSERT INTO shopping_history (item_id, name, purchased_on, purchased_at, purchased_by)
-             VALUES (?, ?, ?, ?, ?)`,
-          )
-          .run(id, item.name, day, stamp, normalizeEmail(email));
-      } else if (!purchased && item.purchased_at !== null) {
-        this.db
-          .prepare(
-            `UPDATE shopping_items
-             SET purchased_at = NULL, purchased_by = NULL, purchased_on = NULL
-             WHERE id = ?`,
-          )
-          .run(id);
-        // Remove the event for the current purchase cycle. Older history rows
-        // have item_id = NULL after a cleanup and are kept for analytics.
-        this.db.prepare('DELETE FROM shopping_history WHERE item_id = ?').run(id);
-      }
-
-      return this.getShoppingItem(id);
+    return this.#writeShopping(email, source, () => {
+      const { max } = this.db
+        .prepare('SELECT COALESCE(MAX(position), -1) AS max FROM list_entries')
+        .get();
+      const id = this.#insertShoppingEntryUnlocked(cleaned, Number(max) + 1);
+      return { entry: this.getShoppingEntry(id), created: true };
     });
   }
 
-  deleteShoppingItem(id) {
-    return this.db.prepare('DELETE FROM shopping_items WHERE id = ?').run(id).changes > 0;
+  addShoppingEntries({ names, email, source = 'user' }) {
+    const open = new Set(
+      this.db
+        .prepare(
+          `SELECT name FROM list_entries
+           WHERE type = 'item' AND checked_at IS NULL`,
+        )
+        .all()
+        .map((row) => nameKey(row.name)),
+    );
+
+    const cleaned = [];
+    const seen = new Set();
+    for (const value of names) {
+      const name = normalizeName(value);
+      const key = nameKey(name);
+      if (!name || seen.has(key) || open.has(key)) continue;
+      seen.add(key);
+      cleaned.push(name);
+    }
+    if (cleaned.length === 0) return [];
+
+    return this.#writeShopping(email, source, () => {
+      const { max } = this.db
+        .prepare('SELECT COALESCE(MAX(position), -1) AS max FROM list_entries')
+        .get();
+      let position = Number(max) + 1;
+      const entries = [];
+      for (const name of cleaned) {
+        const id = this.#insertShoppingEntryUnlocked(name, position);
+        position += 1;
+        entries.push(this.getShoppingEntry(id));
+      }
+      return entries;
+    });
   }
 
-  clearPurchasedShoppingItems() {
-    return this.db
-      .prepare('DELETE FROM shopping_items WHERE purchased_at IS NOT NULL')
-      .run().changes;
+  updateShoppingEntry({ id, name, checked, type, email, source = 'user' }) {
+    return this.#tx(() => {
+      const entry = this.getShoppingEntry(id);
+      if (!entry) return null;
+
+      const fields = [];
+      const values = [];
+
+      if (name !== undefined) {
+        const cleaned = normalizeName(name);
+        if (!cleaned) return null;
+        if (cleaned !== entry.name) {
+          fields.push('name = ?');
+          values.push(cleaned);
+        }
+      }
+
+      let nextType = entry.type;
+      if (type !== undefined) {
+        if (type !== 'item' && type !== 'delimiter') return null;
+        if (type !== entry.type) {
+          fields.push('type = ?');
+          values.push(type);
+          nextType = type;
+        }
+      }
+      if (nextType === 'delimiter' && entry.checked_at !== null) {
+        fields.push('checked_at = NULL');
+      }
+
+      if (checked !== undefined) {
+        if (nextType === 'delimiter' && checked) return null;
+        const nextCheckedAt = checked ? entry.checked_at || nowIso() : null;
+        if ((entry.checked_at || null) !== nextCheckedAt) {
+          fields.push('checked_at = ?');
+          values.push(nextCheckedAt);
+        }
+      }
+
+      if (fields.length === 0) return { entry, changed: false };
+      this.#snapshotShopping(email, source);
+      this.db
+        .prepare(`UPDATE list_entries SET ${fields.join(', ')} WHERE id = ?`)
+        .run(...values, id);
+      return { entry: this.getShoppingEntry(id), changed: true };
+    });
   }
 
-  shoppingHistory(limit = 20) {
+  deleteShoppingEntry({ id, email, source = 'user' }) {
+    return this.#tx(() => {
+      if (!this.getShoppingEntry(id)) return false;
+      this.#snapshotShopping(email, source);
+      this.db.prepare('DELETE FROM list_entries WHERE id = ?').run(id);
+      return true;
+    });
+  }
+
+  reorderShoppingEntries({ ids, email, source = 'user' }) {
+    const current = this.#listShoppingEntriesUnlocked();
+    const currentIds = current.map((entry) => entry.id);
+    const desired = ids.map((id) => Number(id));
+    const desiredSet = new Set(desired);
+
+    if (
+      desired.length !== currentIds.length ||
+      desiredSet.size !== desired.length ||
+      !currentIds.every((id) => desiredSet.has(id))
+    ) {
+      return null;
+    }
+    if (currentIds.every((id, index) => id === desired[index])) return current;
+
+    return this.#writeShopping(email, source, () => {
+      const update = this.db.prepare('UPDATE list_entries SET position = ? WHERE id = ?');
+      desired.forEach((id, index) => update.run(index, id));
+      return this.#listShoppingEntriesUnlocked();
+    });
+  }
+
+  applyShoppingSections({ sections, email, source = 'ai' }) {
+    return this.#writeShopping(email, source, () => {
+      const pending = new Map();
+      for (const entry of this.#listShoppingEntriesUnlocked()) {
+        if (entry.type !== 'item') continue;
+        const key = nameKey(entry.name);
+        if (!pending.has(key)) pending.set(key, []);
+        pending.get(key).push(entry);
+      }
+
+      const ordered = [];
+      const pushSection = (sectionName, names) => {
+        const name = normalizeName(sectionName);
+        if (!name) return;
+        const items = [];
+        for (const itemName of names) {
+          const key = nameKey(itemName);
+          const existing = pending.get(key)?.shift();
+          if (existing) {
+            items.push(existing);
+          } else if (normalizeName(itemName)) {
+            items.push({ id: null, type: 'item', name: normalizeName(itemName), checked_at: null });
+          }
+        }
+        if (items.length === 0) return;
+        ordered.push({ id: null, type: 'delimiter', name, checked_at: null });
+        ordered.push(...items);
+      };
+
+      for (const section of sections) {
+        pushSection(section.name, section.items || []);
+      }
+
+      const leftovers = [...pending.values()].flat();
+      if (leftovers.length > 0) {
+        ordered.push({ id: null, type: 'delimiter', name: 'Sonstiges', checked_at: null });
+        ordered.push(...leftovers);
+      }
+
+      this.db.prepare('DELETE FROM list_entries').run();
+      const insert = this.db.prepare(
+        `INSERT INTO list_entries (id, type, name, position, checked_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      ordered.forEach((entry, index) => {
+        insert.run(entry.id ?? null, entry.type, entry.name, index, entry.checked_at ?? null);
+      });
+      return this.#listShoppingEntriesUnlocked();
+    });
+  }
+
+  completeShopping({ purchasedOn, market, totalPriceCents, email }) {
+    return this.#tx(() => {
+      const checked = this.db
+        .prepare(
+          `SELECT id, name FROM list_entries
+           WHERE type = 'item' AND checked_at IS NOT NULL
+           ORDER BY position ASC, id ASC`,
+        )
+        .all();
+      if (checked.length === 0) return null;
+
+      this.#snapshotShopping(email, 'user');
+
+      const purchase = this.db
+        .prepare(
+          `INSERT INTO purchases (purchased_on, market, total_price_cents)
+           VALUES (?, ?, ?)`,
+        )
+        .run(purchasedOn, normalizeName(market), totalPriceCents ?? null);
+      const purchaseId = Number(purchase.lastInsertRowid);
+
+      const insertItem = this.db.prepare(
+        `INSERT INTO purchase_items (purchase_id, name, price_cents)
+         VALUES (?, ?, NULL)`,
+      );
+      const remove = this.db.prepare('DELETE FROM list_entries WHERE id = ?');
+      for (const entry of checked) {
+        insertItem.run(purchaseId, entry.name);
+        remove.run(entry.id);
+      }
+
+      this.#removeEmptyDelimitersUnlocked();
+      // Completion is the commit point; changes before the shop are no longer
+      // interesting and the stack starts fresh for the next one.
+      this.db.prepare('DELETE FROM list_snapshots').run();
+      return this.getPurchase(purchaseId);
+    });
+  }
+
+  #listPurchaseItems() {
     return this.db
       .prepare(
-        `SELECT id, item_id, name, purchased_on, purchased_at, purchased_by
-         FROM shopping_history
-         ORDER BY purchased_at DESC
-         LIMIT ?`,
+        `SELECT id, purchase_id, name, price_cents
+         FROM purchase_items
+         ORDER BY id ASC`,
       )
-      .all(limit);
+      .all();
+  }
+
+  listPurchases() {
+    const purchases = this.db
+      .prepare(
+        `SELECT id, purchased_on, market, total_price_cents
+         FROM purchases
+         ORDER BY purchased_on DESC, id DESC`,
+      )
+      .all();
+    const byPurchase = new Map();
+    for (const item of this.#listPurchaseItems()) {
+      if (!byPurchase.has(item.purchase_id)) byPurchase.set(item.purchase_id, []);
+      byPurchase.get(item.purchase_id).push(item);
+    }
+    return purchases.map((purchase) => ({
+      ...purchase,
+      items: byPurchase.get(purchase.id) || [],
+    }));
+  }
+
+  getPurchase(id) {
+    return this.listPurchases().find((purchase) => purchase.id === id) || null;
+  }
+
+  updatePurchase({ id, market, totalPriceCents }) {
+    const fields = [];
+    const values = [];
+    if (market !== undefined) {
+      fields.push('market = ?');
+      values.push(normalizeName(market));
+    }
+    if (totalPriceCents !== undefined) {
+      fields.push('total_price_cents = ?');
+      values.push(totalPriceCents);
+    }
+    if (fields.length === 0) return this.getPurchase(id);
+
+    this.db
+      .prepare(`UPDATE purchases SET ${fields.join(', ')} WHERE id = ?`)
+      .run(...values, id);
+    return this.getPurchase(id);
+  }
+
+  shoppingMarkets() {
+    return this.db
+      .prepare(
+        `SELECT market
+         FROM purchases
+         WHERE market <> ''
+         GROUP BY market COLLATE NOCASE
+         ORDER BY COUNT(*) DESC, MAX(purchased_on) DESC, market ASC`,
+      )
+      .all()
+      .map((row) => row.market);
   }
 
   shoppingSuggestions(limit = 100) {
     return this.db
       .prepare(
-        `SELECT name
-         FROM shopping_history
-         GROUP BY name COLLATE NOCASE
-         ORDER BY MAX(purchased_at) DESC
+        `SELECT pi.name
+         FROM purchase_items pi
+         JOIN purchases p ON p.id = pi.purchase_id
+         GROUP BY pi.name COLLATE NOCASE
+         ORDER BY COUNT(*) DESC, MAX(p.purchased_on) DESC, pi.name ASC
          LIMIT ?`,
       )
       .all(limit)
@@ -455,16 +856,113 @@ class Store {
   shoppingPurchaseStats(limit = 200) {
     return this.db
       .prepare(
-        `SELECT name,
+        `SELECT pi.name,
                 COUNT(*) AS count,
-                MAX(purchased_on) AS last_purchased_on,
-                MAX(purchased_at) AS last_purchased_at
-         FROM shopping_history
-         GROUP BY name COLLATE NOCASE
-         ORDER BY count DESC, last_purchased_at DESC
+                MAX(p.purchased_on) AS last_purchased_on
+         FROM purchase_items pi
+         JOIN purchases p ON p.id = pi.purchase_id
+         GROUP BY pi.name COLLATE NOCASE
+         ORDER BY count DESC, last_purchased_on DESC, pi.name ASC
          LIMIT ?`,
       )
       .all(limit);
+  }
+
+  shoppingDueCandidates(today, limit = 12) {
+    const rows = this.db
+      .prepare(
+        `SELECT pi.name, p.purchased_on
+         FROM purchase_items pi
+         JOIN purchases p ON p.id = pi.purchase_id
+         WHERE p.purchased_on <= ?
+         ORDER BY pi.name COLLATE NOCASE ASC, p.purchased_on ASC`,
+      )
+      .all(today);
+
+    const series = new Map();
+    for (const row of rows) {
+      const key = nameKey(row.name);
+      if (!series.has(key)) series.set(key, { name: row.name, days: [] });
+      const dates = series.get(key).days;
+      if (dates.at(-1) !== row.purchased_on) dates.push(row.purchased_on);
+    }
+
+    const due = [];
+    for (const entry of series.values()) {
+      if (entry.days.length < 3) continue;
+
+      const first = Date.parse(`${entry.days[0]}T00:00:00Z`);
+      const last = Date.parse(`${entry.days.at(-1)}T00:00:00Z`);
+      const todayStamp = Date.parse(`${today}T00:00:00Z`);
+      if (!Number.isFinite(first) || !Number.isFinite(last) || !Number.isFinite(todayStamp)) {
+        continue;
+      }
+
+      const intervals = entry.days.length - 1;
+      const averageIntervalDays = Math.round((last - first) / 86_400_000 / intervals);
+      const daysSinceLast = Math.round((todayStamp - last) / 86_400_000);
+      if (averageIntervalDays <= 0 || daysSinceLast < averageIntervalDays) continue;
+
+      due.push({
+        name: entry.name,
+        count: entry.days.length,
+        averageIntervalDays,
+        daysSinceLast,
+        lastPurchasedOn: entry.days.at(-1),
+      });
+    }
+
+    due.sort((left, right) => {
+      const leftOverdueDays = left.daysSinceLast - left.averageIntervalDays;
+      const rightOverdueDays = right.daysSinceLast - right.averageIntervalDays;
+      return rightOverdueDays - leftOverdueDays;
+    });
+    return due.slice(0, limit);
+  }
+
+  listShoppingSnapshots() {
+    return this.db
+      .prepare(
+        `SELECT id, snapshotted_at, actor, source, state_json
+         FROM list_snapshots
+         ORDER BY id ASC`,
+      )
+      .all()
+      .map((row) => ({
+        id: row.id,
+        snapshotted_at: row.snapshotted_at,
+        actor: row.actor,
+        source: row.source,
+        state: JSON.parse(row.state_json),
+      }));
+  }
+
+  getShoppingSnapshot(id) {
+    return this.listShoppingSnapshots().find((snapshot) => snapshot.id === id) || null;
+  }
+
+  restoreShoppingSnapshot({ id, email }) {
+    return this.#tx(() => {
+      const snapshot = this.getShoppingSnapshot(id);
+      if (!snapshot) return null;
+
+      this.#snapshotShopping(email, 'user');
+      this.db.prepare('DELETE FROM list_entries').run();
+      const insert = this.db.prepare(
+        `INSERT INTO list_entries (id, type, name, position, checked_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      );
+      snapshot.state.forEach((entry, index) => {
+        insert.run(
+          entry.id ?? null,
+          entry.type === 'delimiter' ? 'delimiter' : 'item',
+          normalizeName(entry.name) || entry.name,
+          Number.isFinite(entry.position) ? entry.position : index,
+          entry.checked_at ?? null,
+        );
+      });
+      return this.#listShoppingEntriesUnlocked();
+    });
   }
 
   // -------------------------------------------------------------------- todos
@@ -472,13 +970,12 @@ class Store {
   listTodos() {
     return this.db
       .prepare(
-        `SELECT id, title, due_date, created_by, created_at,
+        `SELECT id, title, due_date, position, created_by, created_at,
                 completed_at, completed_by, reminded_at
          FROM todos
          ORDER BY (completed_at IS NOT NULL) ASC,
-                  (due_date IS NULL) ASC,
-                  due_date ASC,
-                  created_at DESC`,
+                  position ASC,
+                  id ASC`,
       )
       .all();
   }
@@ -487,7 +984,7 @@ class Store {
     return (
       this.db
         .prepare(
-          `SELECT id, title, due_date, created_by, created_at,
+          `SELECT id, title, due_date, position, created_by, created_at,
                   completed_at, completed_by, reminded_at
            FROM todos WHERE id = ?`,
         )
@@ -496,13 +993,33 @@ class Store {
   }
 
   addTodo({ title, dueDate, email }) {
+    const { max } = this.db.prepare('SELECT COALESCE(MAX(position), -1) AS max FROM todos').get();
     const result = this.db
       .prepare(
-        `INSERT INTO todos (title, due_date, created_by, created_at)
-         VALUES (?, ?, ?, ?)`,
+        `INSERT INTO todos (title, due_date, position, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
       )
-      .run(title, dueDate || null, normalizeEmail(email), nowIso());
+      .run(title, dueDate || null, Number(max) + 1, normalizeEmail(email), nowIso());
     return this.getTodo(Number(result.lastInsertRowid));
+  }
+
+  reorderTodos(ids) {
+    const desired = ids.map((id) => Number(id));
+    if (new Set(desired).size !== desired.length) return null;
+
+    const existing = new Set(
+      this.db
+        .prepare('SELECT id FROM todos')
+        .all()
+        .map((row) => row.id),
+    );
+    if (!desired.every((id) => existing.has(id))) return null;
+
+    this.#tx(() => {
+      const update = this.db.prepare('UPDATE todos SET position = ? WHERE id = ?');
+      desired.forEach((id, index) => update.run(index, id));
+    });
+    return this.listTodos();
   }
 
   updateTodo({ id, title, dueDate, completed, email, timezone }) {

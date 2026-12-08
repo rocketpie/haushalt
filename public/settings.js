@@ -8,6 +8,9 @@
   const saveButton = document.getElementById('reminder-save');
   const resetButton = document.getElementById('reminder-reset');
   const hint = document.getElementById('reminder-hint');
+  const nameForm = document.getElementById('name-form');
+  const nameInput = document.getElementById('name-input');
+  const nameSave = document.getElementById('name-save');
   const sessionList = document.getElementById('session-list');
   const toastEl = document.getElementById('toast');
   let toastTimer = null;
@@ -153,6 +156,7 @@
   }
 
   function showSettings(settings) {
+    if (nameInput) nameInput.value = settings.name || '';
     timeInput.value = settings.reminderTime;
     if (hint) {
       hint.textContent = settings.customReminderTime
@@ -168,6 +172,23 @@
       toast(error.message, 'error');
     }
   }
+
+  nameForm?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    nameSave.disabled = true;
+    try {
+      const settings = await api('/api/settings', {
+        method: 'PATCH',
+        body: { name: nameInput.value.trim() },
+      });
+      showSettings(settings);
+      toast('Name gespeichert.', 'success');
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      nameSave.disabled = false;
+    }
+  });
 
   form.addEventListener('submit', async (event) => {
     event.preventDefault();

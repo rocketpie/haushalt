@@ -8,6 +8,7 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS users (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   email      TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  name       TEXT,
   is_admin   INTEGER NOT NULL DEFAULT 0 CHECK (is_admin IN (0, 1)),
   created_at TEXT NOT NULL
 );
@@ -46,33 +47,46 @@ CREATE TABLE IF NOT EXISTS login_confirmations (
 CREATE INDEX IF NOT EXISTS login_confirmations_token_idx
   ON login_confirmations (login_token_id);
 
-CREATE TABLE IF NOT EXISTS shopping_items (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  name         TEXT NOT NULL,
-  created_by   TEXT NOT NULL,
-  created_at   TEXT NOT NULL,
-  purchased_at TEXT,
-  purchased_by TEXT,
-  purchased_on TEXT
+CREATE TABLE IF NOT EXISTS list_entries (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  type       TEXT NOT NULL DEFAULT 'item' CHECK (type IN ('item', 'delimiter')),
+  name       TEXT NOT NULL,
+  position   REAL NOT NULL,
+  checked_at TEXT
 );
-CREATE INDEX IF NOT EXISTS shopping_items_active_idx
-  ON shopping_items (purchased_at, created_at);
+CREATE INDEX IF NOT EXISTS list_entries_position_idx ON list_entries (position, id);
 
-CREATE TABLE IF NOT EXISTS shopping_history (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  item_id      INTEGER REFERENCES shopping_items (id) ON DELETE SET NULL,
-  name         TEXT NOT NULL,
-  purchased_on TEXT NOT NULL,
-  purchased_at TEXT NOT NULL,
-  purchased_by TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS purchases (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  purchased_on      TEXT NOT NULL,
+  market            TEXT NOT NULL,
+  total_price_cents INTEGER
 );
-CREATE INDEX IF NOT EXISTS shopping_history_name_idx ON shopping_history (name);
-CREATE INDEX IF NOT EXISTS shopping_history_date_idx ON shopping_history (purchased_on);
+CREATE INDEX IF NOT EXISTS purchases_date_idx ON purchases (purchased_on, id);
+
+CREATE TABLE IF NOT EXISTS purchase_items (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  purchase_id INTEGER NOT NULL REFERENCES purchases (id) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  price_cents INTEGER
+);
+CREATE INDEX IF NOT EXISTS purchase_items_purchase_idx ON purchase_items (purchase_id);
+CREATE INDEX IF NOT EXISTS purchase_items_name_idx ON purchase_items (name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS list_snapshots (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  snapshotted_at TEXT NOT NULL,
+  actor          TEXT NOT NULL,
+  source         TEXT NOT NULL CHECK (source IN ('user', 'ai')),
+  state_json     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS list_snapshots_time_idx ON list_snapshots (id);
 
 CREATE TABLE IF NOT EXISTS todos (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
   title        TEXT NOT NULL,
   due_date     TEXT,
+  position     REAL NOT NULL DEFAULT 0,
   created_by   TEXT NOT NULL,
   created_at   TEXT NOT NULL,
   completed_at TEXT,
