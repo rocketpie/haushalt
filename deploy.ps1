@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Build and publish the Haushalt website and its environment.
+    CI/CD Process. Build and publish the Haushalt website and its environment.
 
 .DESCRIPTION
     Publishes to the website contract:
@@ -11,8 +11,8 @@
       haushalt.tar.zst.sha256
       environment.env
 
-    The environment file is generated from ~/.haushalt/config.json and uploaded
-    with mode 600. The host installs it as
+    The environment file is generated from ~/.haushalt/config.json (see config.example.json) 
+    and uploaded with mode 600. The host installs it as
     /srv/websites/haushalt/environment.env (mode 0600) and passes it to the
     container with Compose env_file. Secrets are never put in the image or
     website.json.

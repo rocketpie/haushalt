@@ -1,0 +1,15 @@
+# Keep it Simple
+- no code is the best code
+- a feature fewer is less worry
+- if a request looks like it needs lots of complexity or new code, note and ask for confirmation
+
+# Coding
+- when coding, variable and function naming should be verbose. optimize code for readability.
+
+# Documentation
+- document intent, decisions, reasoning or tradeoffs, not what the code does.
+- when placing documentation: 
+  why or when would a user need this info? 
+  where would he look for it? put it there.
+- never document twice. Put it in docs/ and only refer to it from everywhere else.
+
