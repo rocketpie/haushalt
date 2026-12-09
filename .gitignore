@@ -8,4 +8,5 @@ config.json
 .DS_Store
 coverage/
 .build/
+.backup/
 ci/test.sqlite

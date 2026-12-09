@@ -10,5 +10,6 @@ config.json
 *.log
 test
 .build
+.backup
 ci/test.sqlite
 .devcontainer
