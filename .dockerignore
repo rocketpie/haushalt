@@ -9,4 +9,6 @@ config.json
 .haushalt
 *.log
 test
+.build
+ci/test.sqlite
 .devcontainer

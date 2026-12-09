@@ -47,8 +47,12 @@ function buildConfig(env = process.env) {
   const baseUrl = envString(env, 'BASE_URL', '').replace(/\/+$/, '');
   const smtpPort = envInt(env, 'SMTP_PORT', 587);
   const smtpSecure = envBool(env, 'SMTP_SECURE', smtpPort === 465);
-  const adminEmail = envString(env, 'ADMIN_EMAIL', 'haushalt-admin@co3d.eu').toLowerCase();
-  const mailFrom = envString(env, 'MAIL_FROM', `Haushalt <${adminEmail}>`);
+  const adminEmail = envString(env, 'ADMIN_EMAIL', '').toLowerCase();
+  const mailFrom = envString(
+    env,
+    'MAIL_FROM',
+    adminEmail ? `Haushalt <${adminEmail}>` : 'Haushalt <noreply@example.com>',
+  );
   const smtpPassB64 = envString(env, 'SMTP_PASS_B64', '');
   const smtpPass = smtpPassB64
     ? Buffer.from(smtpPassB64, 'base64').toString('utf8')
@@ -97,7 +101,11 @@ function buildConfig(env = process.env) {
       timeoutMs: clamp(envInt(env, 'ASSISTANT_TIMEOUT_MS', 15_000), 1_000, 60_000),
     },
     vapid: {
-      subject: envString(env, 'VAPID_SUBJECT', `mailto:${adminEmail}`),
+      subject: envString(
+        env,
+        'VAPID_SUBJECT',
+        adminEmail ? `mailto:${adminEmail}` : 'mailto:noreply@example.com',
+      ),
       publicKey: envString(env, 'VAPID_PUBLIC_KEY', ''),
       privateKey: envString(env, 'VAPID_PRIVATE_KEY', ''),
     },

@@ -5,6 +5,7 @@ A small, self-hosted household secretary App
 ## Einkaufsliste
 
 - Artikel und Abschnitte sind frei sortierbar.
+- Offline im Supermarkt abhaken und Artikel hinzufügen.
 - Historie abgeschlossener Einkäufe mit Datum, Markt, Preis und Artikeln.
 - Autocomplete aus der Historie.
 
@@ -15,15 +16,19 @@ A small, self-hosted household secretary App
 
 ## Assistant
 
-- Kann Einkaufs-Historie berücksichtigen
+- Kann Einkaufs-Historie berücksichtigen.
 - Kennt Name und eigene Einstellungen.
-- Intelligente 'Einkauf vorbereiten' Funktion
+- Kann persönliche Favoriten berücksichtigen.
+- Intelligente 'Einkauf vorbereiten' Funktion.
 - Unbeabsichtigte Änderungen des Assistant können einfach rückgängig gemacht werden.
 
 ## Passwordless
 
-- Anmelden ohne Passwort
-- Aktive Anmeldungen auditierbar
+- Anmelden ohne Passwort.
+- Neue Benutzer werden vom Admin zugelassen.
+- Aktive Anmeldungen auditierbar.
+
+## [Dokumentation](docs/)
 
 ## Kudo's
 Built with `Opencode`, `DeepSeek`, Node.js 24, Express, `node:sqlite` (no native database dependency), `web-push` and `nodemailer`.

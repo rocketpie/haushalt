@@ -20,6 +20,10 @@ const mailer = createMailer(config, console);
 const to = process.argv[2] || config.adminEmail;
 
 (async () => {
+  if (!to) {
+    console.error('Empfänger fehlt. Übergib eine Adresse oder setze ADMIN_EMAIL.');
+    process.exit(1);
+  }
   if (!mailer.configured) {
     console.error(
       'SMTP ist nicht konfiguriert. Setze SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS und MAIL_FROM.',
@@ -27,7 +31,7 @@ const to = process.argv[2] || config.adminEmail;
     process.exit(1);
   }
 
-  const result = await mailer.sendTestEmail({ to });
+  const result = await mailer.sendTestEmail({ to, siteUrl: config.baseUrl });
   if (!result.sent) {
     console.error(`Test-E-Mail an ${to} konnte nicht gesendet werden.`);
     process.exit(1);

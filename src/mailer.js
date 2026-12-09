@@ -11,6 +11,14 @@ function escapeHtml(value) {
     .replaceAll("'", '&#039;');
 }
 
+function siteNameFromUrl(value) {
+  try {
+    return new URL(value).host;
+  } catch {
+    return 'Haushalt';
+  }
+}
+
 function createMailer(config, logger = console) {
   const { mail } = config;
   const configured = Boolean(mail.host);
@@ -32,11 +40,12 @@ function createMailer(config, logger = console) {
   }
 
   async function sendLoginEmail({ to, url, expiresMinutes }) {
+    const siteHost = siteNameFromUrl(url);
     const subject = 'Dein Anmelde-Link für Haushalt';
     const text = [
       'Hallo,',
       '',
-      'hier ist dein Anmelde-Link für haushalt.co3d.eu:',
+      `hier ist dein Anmelde-Link für ${siteHost}:`,
       '',
       url,
       '',
@@ -53,7 +62,7 @@ function createMailer(config, logger = console) {
           <p style="margin:0 0 8px; font-size:13px; letter-spacing:.08em; text-transform:uppercase; color:#6b756e;">Haushalt</p>
           <h1 style="margin:0 0 16px; font-size:24px;">Dein Anmelde-Link</h1>
           <p style="margin:0 0 24px; line-height:1.6; color:#44504a;">
-            Klicke auf den Button, um dich bei <strong>haushalt.co3d.eu</strong> anzumelden.
+            Klicke auf den Button, um dich bei <strong>${escapeHtml(siteHost)}</strong> anzumelden.
           </p>
           <p style="margin:0 0 24px;">
             <a href="${escapeHtml(url)}" style="display:inline-block; background:#2f6b4f; color:#fff; text-decoration:none; padding:13px 22px; border-radius:10px; font-weight:600;">
@@ -99,17 +108,18 @@ function createMailer(config, logger = console) {
     }
   }
 
-  async function sendTestEmail({ to }) {
+  async function sendTestEmail({ to, siteUrl = '' }) {
     if (!transport) {
       logger.error?.('[mail] Kein SMTP-Transport konfiguriert.');
       return { sent: false, configured: false };
     }
 
+    const siteHost = siteNameFromUrl(siteUrl || config.baseUrl);
     const subject = 'Haushalt · Test-E-Mail';
     const text = [
       'Hallo,',
       '',
-      'wenn du diese E-Mail siehst, funktioniert der SMTP-Versand für haushalt.co3d.eu.',
+      `wenn du diese E-Mail siehst, funktioniert der SMTP-Versand für ${siteHost}.`,
       '',
       'Viele Grüße',
       'Haushalt',
@@ -120,7 +130,7 @@ function createMailer(config, logger = console) {
           <p style="margin:0 0 8px; font-size:13px; letter-spacing:.08em; text-transform:uppercase; color:#6b756e;">Haushalt</p>
           <h1 style="margin:0 0 16px; font-size:24px;">SMTP funktioniert</h1>
           <p style="margin:0; line-height:1.6; color:#44504a;">
-            Diese Test-E-Mail wurde von <strong>haushalt.co3d.eu</strong> versendet.
+            Diese Test-E-Mail wurde von <strong>${escapeHtml(siteHost)}</strong> versendet.
             Anmelde-Links können jetzt zugestellt werden.
           </p>
         </div>

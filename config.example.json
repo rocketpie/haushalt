@@ -1,12 +1,13 @@
 {
-  "baseUrl": "https://haushalt.co3d.eu",
+  "baseUrl": "https://haushalt.example.com",
+  "adminEmail": "admin@example.com",
   "mail": {
     "host": "smtp.mailbox.org",
     "port": 465,
     "secure": true,
-    "user": "haushalt-admin@co3d.eu",
-    "pass": "replace-with-mailbox-app-password",
-    "from": "Haushalt <haushalt-admin@co3d.eu>"
+    "user": "haushalt@example.com",
+    "pass": "replace-with-mail-app-password",
+    "from": "Haushalt <haushalt@example.com>"
   },
   "assistant": {
     "provider": "openai",

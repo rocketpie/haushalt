@@ -12,7 +12,7 @@ const {
   localDate,
 } = require('./util');
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const SNAPSHOT_LIMIT = 50;
 const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
 
@@ -37,6 +37,22 @@ class Store {
     const isNew = !metaTable;
     const now = nowIso();
 
+    // Fail before writing any schema, otherwise a missing ADMIN_EMAIL would
+    // leave an empty database whose next start no longer looks new.
+    if (isNew && !adminEmail) {
+      const usersTable = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+        .get();
+      const existingUsers = usersTable
+        ? this.db.prepare('SELECT COUNT(*) AS count FROM users').get().count
+        : 0;
+      if (existingUsers === 0) {
+        throw new Error(
+          'ADMIN_EMAIL muss gesetzt sein, wenn eine neue Datenbank angelegt wird.',
+        );
+      }
+    }
+
     // The schema is idempotent so it can also repair a partially initialised
     // database before a future migration is added.
     this.db.exec(schemaSql);
@@ -44,6 +60,13 @@ class Store {
     this.#ensureColumn('login_tokens', 'ip', 'TEXT');
     this.#ensureColumn('users', 'name', 'TEXT');
     this.#ensureColumn('todos', 'position', 'REAL NOT NULL DEFAULT 0');
+    this.#ensureColumn('list_entries', 'client_id', 'TEXT');
+    // Partial index: existing rows have no client id, but a value must be
+    // unique once set so an offline add retry maps to the same row.
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS list_entries_client_id_idx
+       ON list_entries (client_id) WHERE client_id IS NOT NULL`,
+    );
 
     this.#positionExistingTodos();
     this.#migrateLegacyShopping(logger);
@@ -51,6 +74,11 @@ class Store {
     if (isNew) {
       const { count } = this.db.prepare('SELECT COUNT(*) AS count FROM users').get();
       if (count === 0) {
+        if (!adminEmail) {
+          throw new Error(
+            'ADMIN_EMAIL muss gesetzt sein, wenn eine neue Datenbank angelegt wird.',
+          );
+        }
         this.db
           .prepare('INSERT INTO users (email, is_admin, created_at) VALUES (?, 1, ?)')
           .run(normalizeEmail(adminEmail), now);
@@ -61,6 +89,7 @@ class Store {
     }
 
     this.setMeta('schema_version', String(SCHEMA_VERSION));
+    if (!this.getMeta('list_revision')) this.setMeta('list_revision', '1');
     if (!this.getMeta('created_at')) this.setMeta('created_at', now);
   }
 
@@ -199,6 +228,14 @@ class Store {
       .run(key, value);
   }
 
+  getListRevision() {
+    return Number.parseInt(this.getMeta('list_revision') || '0', 10) || 0;
+  }
+
+  #bumpListRevision() {
+    this.setMeta('list_revision', String(this.getListRevision() + 1));
+  }
+
   // ---------------------------------------------------------------- users
 
   listUsers() {
@@ -265,6 +302,7 @@ class Store {
       this.db.prepare('DELETE FROM push_subscriptions WHERE email = ? COLLATE NOCASE').run(user.email);
       this.db.prepare('DELETE FROM user_settings WHERE email = ? COLLATE NOCASE').run(user.email);
       this.db.prepare('DELETE FROM todo_reminders WHERE email = ? COLLATE NOCASE').run(user.email);
+      this.db.prepare('DELETE FROM favorites WHERE email = ? COLLATE NOCASE').run(user.email);
       const tokens = this.db
         .prepare('SELECT id FROM login_tokens WHERE email = ? COLLATE NOCASE')
         .all(user.email);
@@ -388,14 +426,75 @@ class Store {
   listPendingRequests(now = nowIso()) {
     return this.db
       .prepare(
-        `SELECT t.id, t.email, t.created_at, t.expires_at, t.user_agent
+        `SELECT t.id, t.email, t.created_at, t.expires_at, t.user_agent,
+                (u.id IS NULL) AS registration
          FROM login_tokens t
-         JOIN users u ON u.email = t.email COLLATE NOCASE
+         LEFT JOIN users u ON u.email = t.email COLLATE NOCASE
          WHERE t.status = 'pending'
            AND t.expires_at > ?
          ORDER BY t.created_at DESC`,
       )
-      .all(now);
+      .all(now)
+      .map((row) => ({ ...row, registration: Boolean(row.registration) }));
+  }
+
+  // The admin page approves per e-mail, not per browser token. One approval
+  // authorises every open request for that address.
+  listPendingRequestGroups(now = nowIso()) {
+    const groups = new Map();
+    for (const request of this.listPendingRequests(now)) {
+      const key = normalizeEmail(request.email);
+      const group = groups.get(key);
+      if (!group) {
+        groups.set(key, {
+          email: key,
+          tokenIds: [request.id],
+          registration: request.registration,
+          createdAt: request.created_at,
+          expiresAt: request.expires_at,
+          userAgent: request.user_agent || null,
+        });
+        continue;
+      }
+      group.tokenIds.push(request.id);
+      if (request.created_at > group.createdAt) group.createdAt = request.created_at;
+      if (request.expires_at > group.expiresAt) group.expiresAt = request.expires_at;
+      if (request.user_agent) group.userAgent = request.user_agent;
+    }
+    return [...groups.values()].sort((left, right) =>
+      right.createdAt.localeCompare(left.createdAt),
+    );
+  }
+
+  countOpenPendingRequests(email, now = nowIso()) {
+    return this.db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM login_tokens
+         WHERE email = ? COLLATE NOCASE AND status = 'pending' AND expires_at > ?`,
+      )
+      .get(normalizeEmail(email), now).count;
+  }
+
+  approvePendingEmail({ email, sessionExpiresAt }) {
+    const normalized = normalizeEmail(email);
+    return this.#tx(() => {
+      let user = this.findUserByEmail(normalized);
+      const createdUser = !user;
+      if (!user) user = this.addUser(normalized, false);
+
+      const result = this.db
+        .prepare(
+          `UPDATE login_tokens
+           SET status = 'authorized', authorized_at = ?, expires_at = ?
+           WHERE email = ? COLLATE NOCASE AND status = 'pending' AND expires_at > ?`,
+        )
+        .run(nowIso(), sessionExpiresAt, normalized, nowIso());
+      return { user, createdUser, authorized: result.changes };
+    });
+  }
+
+  listAdmins() {
+    return this.listUsers().filter((user) => user.is_admin);
   }
 
   authorizeLoginToken(id, expiresAt) {
@@ -454,20 +553,20 @@ class Store {
   #listShoppingEntriesUnlocked() {
     return this.db
       .prepare(
-        `SELECT id, type, name, position, checked_at
+        `SELECT id, type, name, position, checked_at, client_id
          FROM list_entries
          ORDER BY position ASC, id ASC`,
       )
       .all();
   }
 
-  #insertShoppingEntryUnlocked(name, position) {
+  #insertShoppingEntryUnlocked(name, position, clientId = null) {
     const result = this.db
       .prepare(
-        `INSERT INTO list_entries (type, name, position)
-         VALUES ('item', ?, ?)`,
+        `INSERT INTO list_entries (type, name, position, client_id)
+         VALUES ('item', ?, ?, ?)`,
       )
-      .run(name, position);
+      .run(name, position, clientId || null);
     return Number(result.lastInsertRowid);
   }
 
@@ -490,6 +589,10 @@ class Store {
          )`,
       )
       .run(SNAPSHOT_LIMIT);
+    // Every real list write advances the revision. It is bumped here so all
+    // write paths (user, assistant, restore, completion) stay in sync, and it
+    // rolls back with the surrounding transaction.
+    this.#bumpListRevision();
   }
 
   #writeShopping(actor, source, callback) {
@@ -535,11 +638,46 @@ class Store {
     return (
       this.db
         .prepare(
-          `SELECT id, type, name, position, checked_at
+          `SELECT id, type, name, position, checked_at, client_id
            FROM list_entries WHERE id = ?`,
         )
         .get(id) || null
     );
+  }
+
+  // ------------------------------------------------------------- favourites
+
+  listFavorites(email) {
+    return this.db
+      .prepare(
+        `SELECT name FROM favorites
+         WHERE email = ? COLLATE NOCASE
+         ORDER BY name COLLATE NOCASE ASC`,
+      )
+      .all(normalizeEmail(email))
+      .map((row) => row.name);
+  }
+
+  addFavorite(email, name) {
+    const cleaned = normalizeName(name);
+    if (!cleaned) return this.listFavorites(email);
+    this.db
+      .prepare(
+        `INSERT INTO favorites (email, name, created_at) VALUES (?, ?, ?)
+         ON CONFLICT (email, name) DO NOTHING`,
+      )
+      .run(normalizeEmail(email), cleaned, nowIso());
+    return this.listFavorites(email);
+  }
+
+  removeFavorite(email, name) {
+    const cleaned = normalizeName(name);
+    if (cleaned) {
+      this.db
+        .prepare('DELETE FROM favorites WHERE email = ? COLLATE NOCASE AND name = ? COLLATE NOCASE')
+        .run(normalizeEmail(email), cleaned);
+    }
+    return this.listFavorites(email);
   }
 
   addShoppingEntry({ name, email, source = 'user' }) {
@@ -602,6 +740,90 @@ class Store {
         entries.push(this.getShoppingEntry(id));
       }
       return entries;
+    });
+  }
+
+  // Offline batch: the client sends every queued change with the revision it
+  // last saw. A stale revision is rejected wholesale instead of merged.
+  applyShoppingSync({ baseVersion, operations, email }) {
+    const base = Number(baseVersion);
+    const current = this.getListRevision();
+    if (!Number.isInteger(base) || base !== current) {
+      return {
+        conflict: true,
+        version: current,
+        entries: this.#listShoppingEntriesUnlocked(),
+        mapping: [],
+      };
+    }
+    if (!Array.isArray(operations) || operations.length === 0) {
+      return {
+        conflict: false,
+        version: current,
+        entries: this.#listShoppingEntriesUnlocked(),
+        mapping: [],
+      };
+    }
+
+    return this.#tx(() => {
+      this.#snapshotShopping(email, 'user');
+      const findClient = this.db.prepare('SELECT id FROM list_entries WHERE client_id = ?');
+      const findOpenByName = this.db.prepare(
+        `SELECT id FROM list_entries
+         WHERE type = 'item' AND checked_at IS NULL AND name = ? COLLATE NOCASE
+         LIMIT 1`,
+      );
+      const setCheckedAt = this.db.prepare('UPDATE list_entries SET checked_at = ? WHERE id = ?');
+      const mapping = [];
+
+      for (const operation of operations) {
+        if (operation?.op === 'add') {
+          const clientId =
+            typeof operation.client_id === 'string' && operation.client_id.length <= 100
+              ? operation.client_id
+              : null;
+          if (clientId) {
+            const existing = findClient.get(clientId);
+            if (existing) {
+              mapping.push({ client_id: clientId, id: existing.id });
+              continue;
+            }
+          }
+
+          const name = normalizeName(operation.name);
+          if (!name) continue;
+
+          const duplicate = findOpenByName.get(name);
+          if (duplicate) {
+            if (clientId) mapping.push({ client_id: clientId, id: duplicate.id });
+            continue;
+          }
+
+          const { max } = this.db
+            .prepare('SELECT COALESCE(MAX(position), -1) AS max FROM list_entries')
+            .get();
+          const id = this.#insertShoppingEntryUnlocked(name, Number(max) + 1, clientId);
+          if (operation.checked === true) setCheckedAt.run(nowIso(), id);
+          if (clientId) mapping.push({ client_id: clientId, id });
+          continue;
+        }
+
+        if (operation?.op === 'check') {
+          const id = Number(operation.id);
+          if (!Number.isInteger(id) || id < 1) continue;
+          const entry = this.getShoppingEntry(id);
+          if (!entry || entry.type !== 'item') continue;
+          const nextCheckedAt = operation.checked ? entry.checked_at || nowIso() : null;
+          if ((entry.checked_at || null) !== nextCheckedAt) setCheckedAt.run(nextCheckedAt, id);
+        }
+      }
+
+      return {
+        conflict: false,
+        version: this.getListRevision(),
+        entries: this.#listShoppingEntriesUnlocked(),
+        mapping,
+      };
     });
   }
 

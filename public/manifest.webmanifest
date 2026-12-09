@@ -3,7 +3,7 @@
   "short_name": "Haushalt",
   "description": "Einkaufsliste, To-dos und Erinnerungen für den Haushalt.",
   "lang": "de",
-  "start_url": "/",
+  "start_url": "/einkauf",
   "scope": "/",
   "display": "standalone",
   "background_color": "#f4f0e6",

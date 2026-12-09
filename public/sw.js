@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'haushalt-static-v12';
+const CACHE_NAME = 'haushalt-static-v13';
 const STATIC_ASSETS = [
   '/styles.css',
   '/push-client.js',
@@ -48,6 +48,33 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+
+  // The shopping page is the offline entry point. Only the HTML shell is
+  // cached (it contains no list data); the list itself comes from
+  // localStorage when the API is unreachable.
+  if (request.mode === 'navigate' && url.pathname === '/einkauf') {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response.ok && new URL(response.url).pathname === '/einkauf') {
+            const copy = response.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          }
+          return response;
+        })
+        .catch(() =>
+          caches.match(request).then(
+            (cached) =>
+              cached ||
+              new Response('Offline', {
+                status: 503,
+                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+              }),
+          ),
+        ),
+    );
+    return;
+  }
 
   if (['style', 'script', 'image', 'manifest'].includes(request.destination)) {
     // Network-first: a deploy must not leave an old app.js or styles.css in

@@ -20,6 +20,7 @@ const {
   truncate,
 } = require('./util');
 const {
+  escapeHtml,
   renderAdmin,
   renderAdminSessions,
   renderApp,
@@ -367,6 +368,21 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     provider: assistantService.provider,
   };
 
+  function notifyAdminsAboutRegistration(email) {
+    if (!pushService?.sendToEmail) return;
+    const payload = {
+      title: 'Haushalt · Neue Registrierung',
+      body: `${email} möchte sich anmelden. Bestätige die Anfrage in den Sitzungen.`,
+      url: '/admin/sessions',
+      tag: `registration-${email}`,
+    };
+    for (const admin of store.listAdmins()) {
+      Promise.resolve(pushService.sendToEmail(admin.email, payload)).catch((error) =>
+        logger.warn?.(`[push] Registrierungshinweis fehlgeschlagen: ${error.message}`),
+      );
+    }
+  }
+
   app.use(securityHeaders(config));
   app.use(
     express.static(path.join(config.root, 'public'), {
@@ -450,7 +466,12 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
 
   app.get('/einstellungen', (req, res) => {
     if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
-    res.send(renderSettings({ auth: req.auth }));
+    res.send(
+      renderSettings({
+        auth: req.auth,
+        baseUrl: publicBaseUrl(req, config),
+      }),
+    );
   });
 
   app.get('/login', (req, res) => {
@@ -473,7 +494,13 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
   app.get('/admin/users', (req, res) => {
     if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
     if (!req.auth.isAdmin) return res.status(403).send(renderForbidden());
-    res.send(renderAdmin({ auth: req.auth }));
+    res.send(
+      renderAdmin({
+        auth: req.auth,
+        adminEmail: config.adminEmail,
+        baseUrl: publicBaseUrl(req, config),
+      }),
+    );
   });
 
   app.get('/admin/sessions', (req, res) => {
@@ -525,8 +552,9 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
         renderMessagePage({
           title: 'Link bereits verwendet',
           heading: 'Dieser Link wurde schon verwendet',
-          message:
-            'Die Anmeldung wurde bereits bestätigt. Öffne <strong>haushalt.co3d.eu</strong> in dem Browser, in dem du den Link angefordert hast – dort bist du angemeldet. Falls nicht, fordere einen neuen Link an.',
+          message: `Die Anmeldung wurde bereits bestätigt. Öffne <strong>${escapeHtml(
+            safeHost(publicBaseUrl(req, config)) || 'die App',
+          )}</strong> in dem Browser, in dem du den Link angefordert hast – dort bist du angemeldet. Falls nicht, fordere einen neuen Link an.`,
           linkHref: '/login',
           linkLabel: 'Neuen Link anfordern',
         }),
@@ -609,12 +637,18 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       });
     }
 
+    const now = new Date();
+    const user = store.findUserByEmail(email);
+    // Unknown addresses are registration requests that an admin approves. They
+    // stay open for a day; a registered address gets the usual short magic link.
+    const ttlMinutes = user ? config.loginTtlMinutes : 24 * 60;
+    const expiresAt = nowIso(addMinutes(now, ttlMinutes));
+    // Count before deleting the browser's previous token, so a retry is not a
+    // new registration request and does not ping the admins again.
+    const hadOpenRequest = store.countOpenPendingRequests(email) > 0;
     if (req.auth?.status === 'pending') {
       store.deleteLoginToken(req.auth.id);
     }
-
-    const now = new Date();
-    const expiresAt = nowIso(addMinutes(now, config.loginTtlMinutes));
     const rawToken = randomToken(32);
     const tokenId = store.createLoginToken({
       tokenHash: sha256(rawToken),
@@ -626,7 +660,6 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     setSessionCookie(res, config, rawToken);
 
     let devLink = null;
-    const user = store.findUserByEmail(email);
     if (user) {
       const code = randomToken(32);
       store.createConfirmation({
@@ -648,6 +681,8 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
         // whether the address is whitelisted).
         delivery.catch((error) => logger.error?.(`[mail] ${error.message}`));
       }
+    } else if (!hadOpenRequest) {
+      notifyAdminsAboutRegistration(email);
     }
 
     store.cleanupExpired();
@@ -830,7 +865,56 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       entries: store.listShoppingEntries(),
       suggestions: store.shoppingSuggestions(100),
       markets: store.shoppingMarkets(),
+      favorites: store.listFavorites(req.auth.email),
+      version: store.getListRevision(),
       today: localDate(config.timezone),
+    });
+  });
+
+  app.post('/api/shopping/sync', requireApiAuth, (req, res) => {
+    if (!Array.isArray(req.body?.operations)) {
+      return res.status(400).json({ error: 'Ungültige Synchronisierung.' });
+    }
+    const operations = req.body.operations.slice(0, 200).map((operation) => {
+      if (operation?.op === 'add') {
+        return {
+          op: 'add',
+          name: truncate(normalizeName(operation.name), 200),
+          checked: operation.checked === true,
+          client_id:
+            typeof operation.client_id === 'string' ? operation.client_id.slice(0, 100) : null,
+        };
+      }
+      if (operation?.op === 'check') {
+        return {
+          op: 'check',
+          id: Number(operation.id),
+          checked: operation.checked === true,
+        };
+      }
+      return null;
+    });
+    if (operations.some((operation) => operation === null)) {
+      return res.status(400).json({ error: 'Ungültige Synchronisierung.' });
+    }
+
+    const result = store.applyShoppingSync({
+      baseVersion: req.body?.base_version,
+      operations,
+      email: req.auth.email,
+    });
+    if (result.conflict) {
+      return res.status(409).json({
+        error: 'Die Liste wurde inzwischen an anderer Stelle geändert.',
+        version: result.version,
+        entries: result.entries,
+      });
+    }
+    res.json({
+      ok: true,
+      version: result.version,
+      entries: result.entries,
+      mapping: result.mapping,
     });
   });
 
@@ -902,6 +986,29 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     const entries = store.reorderShoppingEntries({ ids, email: req.auth.email });
     if (!entries) return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
     res.json({ entries });
+  });
+
+  // -------------------------------------------------------------- favourites
+
+  app.get('/api/favorites', requireApiAuth, (req, res) => {
+    res.json({ favorites: store.listFavorites(req.auth.email) });
+  });
+
+  app.post('/api/favorites/toggle', requireApiAuth, (req, res) => {
+    const name = truncate(normalizeName(req.body?.name), 200);
+    if (!name) return res.status(400).json({ error: 'Bitte gib einen Artikel ein.' });
+    const favorites = store.listFavorites(req.auth.email);
+    const isFavorite = favorites.some((entry) => nameKey(entry) === nameKey(name));
+    const next = isFavorite
+      ? store.removeFavorite(req.auth.email, name)
+      : store.addFavorite(req.auth.email, name);
+    res.json({ favorited: !isFavorite, favorites: next });
+  });
+
+  app.delete('/api/favorites', requireApiAuth, (req, res) => {
+    const name = truncate(normalizeName(req.body?.name), 200);
+    if (!name) return res.status(400).json({ error: 'Bitte gib einen Artikel ein.' });
+    res.json({ favorites: store.removeFavorite(req.auth.email, name) });
   });
 
   app.post('/api/shopping/complete', requireApiAuth, (req, res) => {
@@ -1210,9 +1317,27 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
   app.get('/api/admin/sessions', requireApiAdmin, (req, res) => {
     res.json({
       sessions: store.listAllSessions(),
-      pending: store.listPendingRequests(),
+      pending: store.listPendingRequestGroups(),
       currentSessionId: req.auth.id,
     });
+  });
+
+  function approvePendingEmail(rawEmail) {
+    const email = normalizeEmail(rawEmail);
+    if (!isValidEmail(email)) return null;
+    if (store.countOpenPendingRequests(email) === 0) return null;
+    return store.approvePendingEmail({
+      email,
+      sessionExpiresAt: nowIso(addDays(new Date(), config.sessionDays)),
+    });
+  }
+
+  app.post('/api/admin/sessions/approve', requireApiAdmin, (req, res) => {
+    const result = approvePendingEmail(req.body?.email);
+    if (!result) {
+      return res.status(404).json({ error: 'Keine offene Anmeldeanfrage für diese Adresse.' });
+    }
+    res.json({ ok: true, createdUser: result.createdUser, email: result.user.email });
   });
 
   app.post('/api/admin/sessions/:id/approve', requireApiAdmin, (req, res) => {
@@ -1229,12 +1354,12 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     if (token.expires_at <= nowIso()) {
       return res.status(409).json({ error: 'Diese Anmeldeanfrage ist abgelaufen.' });
     }
-    if (!store.findUserByEmail(token.email)) {
-      return res.status(409).json({ error: 'Diese Adresse ist nicht freigeschaltet.' });
-    }
 
-    store.authorizeLoginToken(id, nowIso(addDays(new Date(), config.sessionDays)));
-    res.json({ ok: true });
+    const result = approvePendingEmail(token.email);
+    if (!result) {
+      return res.status(409).json({ error: 'Diese Anmeldeanfrage ist nicht mehr offen.' });
+    }
+    res.json({ ok: true, createdUser: result.createdUser, email: result.user.email });
   });
 
   app.delete('/api/admin/sessions/:id', requireApiAdmin, (req, res) => {

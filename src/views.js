@@ -4,7 +4,7 @@ const { formatGermanDate } = require('./util');
 
 // Bump this whenever static assets change. The versioned URL bypasses an old
 // service-worker cache even before the new worker has taken over.
-const ASSET_VERSION = '2026-12-08-4';
+const ASSET_VERSION = '2026-12-09-1';
 
 function assetUrl(src) {
   const separator = src.includes('?') ? '&' : '?';
@@ -31,6 +31,7 @@ const icons = {
   calendar: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="18" height="16" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="M8 3v4M16 3v4M3 10h18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   users: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><circle cx="9" cy="8" r="3.2" stroke="currentColor" stroke-width="1.8"/><path d="M3 20c0-3.2 2.7-5.5 6-5.5s6 2.3 6 5.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M15.5 5.3a3.2 3.2 0 0 1 0 5.9M17 14.8c2.4.5 4 2.4 4 5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`,
   shield: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M12 3 5 6v5.5c0 4.4 2.9 7.8 7 9.5 4.1-1.7 7-5.1 7-9.5V6l-7-3Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m9 12 2 2 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  star: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="m12 4 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.6-4.8 2.6.9-5.4L4.2 9.7l5.4-.8L12 4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`,
   mail: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><rect x="3" y="5" width="18" height="14" rx="2" stroke="currentColor" stroke-width="1.8"/><path d="m4 7 8 6 8-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   plus: `<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
   trash: `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
@@ -140,12 +141,12 @@ function renderLogin({ auth = null, pendingEmail = '', ttlMinutes = 15 }) {
             hasPending
               ? `<div class="notice notice-info login-pending" role="status">
                    <span class="notice-icon">${icons.mail}</span>
-                   <div><strong>Prüfe dein Postfach.</strong><br>
-                   Wir haben einen Anmelde-Link an <span class="nowrap">${escapeHtml(pendingEmail)}</span> geschickt.
-                   Diese Seite meldet dich automatisch an, sobald der Link geöffnet wurde.</div>
+                   <div><strong>Anmeldung angefragt.</strong><br>
+                   Wir haben eine Anmeldung für <span class="nowrap">${escapeHtml(pendingEmail)}</span> angefragt.
+                   Diese Seite meldet dich automatisch an, sobald die Anmeldung bestätigt wurde.</div>
                  </div>`
-              : `<p class="muted login-intro">Gib deine E-Mail-Adresse ein. Wenn sie freigeschaltet ist,
-                 schicken wir dir einen Link – kein Passwort nötig.</p>`
+              : `<p class="muted login-intro">Gib deine E-Mail-Adresse ein. Registrierte Adressen
+                 bekommen einen Link. Neue Adressen werden nach einer Anfrage freigegeben – kein Passwort nötig.</p>`
           }
 
           <form id="login-form" class="login-form" novalidate>
@@ -161,8 +162,8 @@ function renderLogin({ auth = null, pendingEmail = '', ttlMinutes = 15 }) {
             <div id="login-result" class="notice" role="status" aria-live="polite" hidden></div>
           </form>
 
-          <p class="fineprint">Nur freigeschaltete Adressen erhalten einen Link. Er ist
-            ${ttlMinutes} Minuten gültig.</p>
+          <p class="fineprint">Neue Adressen werden vom Admin freigegeben. Ein Link ist
+            ${ttlMinutes} Minuten gültig; eine offene Anfrage 24 Stunden.</p>
         </div>
         <p class="login-footer">${icons.lock}<span>Kein Passwort. Nur ein Link in deinem Postfach.</span></p>
       </section>
@@ -271,7 +272,16 @@ function renderApp({ auth, view = 'shopping', assistant = null }) {
   });
 }
 
-function renderSettings({ auth }) {
+function siteHost(value) {
+  try {
+    return new URL(value).host;
+  } catch {
+    return '';
+  }
+}
+
+function renderSettings({ auth, baseUrl = '' }) {
+  const host = siteHost(baseUrl);
   const content = `
     <main class="container narrow app-main settings-main">
       <section class="page-intro">
@@ -326,6 +336,20 @@ function renderSettings({ auth }) {
 
       <section class="card">
         <div class="card-head card-head--plain">
+          <span class="card-icon card-icon--amber">${icons.star}</span>
+          <div class="card-title">
+            <h2>Favoriten</h2>
+            <p>Artikel, die du auf der Einkaufsliste mit einem Stern markiert hast.</p>
+          </div>
+        </div>
+
+        <div id="favorite-list" class="favorite-list" aria-live="polite">
+          <p class="session-empty">Favoriten werden geladen …</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head card-head--plain">
           <span class="card-icon card-icon--green">${icons.device}</span>
           <div class="card-title">
             <h2>Meine Sitzungen</h2>
@@ -355,7 +379,7 @@ function renderSettings({ auth }) {
 
       <footer class="app-footer settings-footer">
         <span>${icons.lock} Eure Daten liegen in einer SQLite-Datei.</span>
-        <a href="https://haushalt.co3d.eu">haushalt.co3d.eu</a>
+        ${host ? `<a href="${escapeHtml(baseUrl)}">${escapeHtml(host)}</a>` : ''}
       </footer>
     </main>`;
 
@@ -385,7 +409,7 @@ function renderAdminSessions({ auth }) {
           <span class="card-icon card-icon--amber">${icons.clock}</span>
           <div class="card-title">
             <h2>Offene Anmeldeanfragen</h2>
-            <p>Adressen, die gerade einen Anmelde-Link angefordert haben.</p>
+            <p>Pro Adresse gruppiert. Neue Adressen werden beim Freigeben angelegt.</p>
           </div>
         </div>
 
@@ -410,8 +434,9 @@ function renderAdminSessions({ auth }) {
 
       <div class="admin-note">
         <span>${icons.shield}</span>
-        <p>Eine Anmeldeanfrage freizugeben meldet das anfragende Gerät sofort an.
-        Sitzungen laufen nach einem Jahr ab und können jederzeit beendet werden.</p>
+        <p>Eine Anmeldeanfrage freizugeben meldet alle offenen Browser dieser Adresse
+        sofort an; unbekannte Adressen werden dabei als Nutzer angelegt. Sitzungen
+        laufen nach einem Jahr ab und können jederzeit beendet werden.</p>
       </div>
     </main>`;
 
@@ -541,7 +566,7 @@ function renderChanges({ auth }) {
   });
 }
 
-function renderAdmin({ auth }) {
+function renderAdmin({ auth, adminEmail = '' }) {
   const content = `
     <main class="container narrow app-main">
       <section class="page-intro">
@@ -586,8 +611,9 @@ function renderAdmin({ auth }) {
 
       <div class="admin-note">
         <span>${icons.shield}</span>
-        <p>Der erste Admin wird beim Anlegen der Datenbank automatisch als
-        <strong>haushalt-admin@co3d.eu</strong> eingetragen.</p>
+        <p>Der erste Admin wird beim Anlegen der Datenbank automatisch eingetragen${
+          adminEmail ? `: <strong>${escapeHtml(adminEmail)}</strong>` : ' (ADMIN_EMAIL)'
+        }.</p>
       </div>
     </main>`;
 

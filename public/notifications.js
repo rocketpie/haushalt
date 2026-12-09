@@ -190,7 +190,8 @@
     'Ist ein Fokus- oder Nicht-stören-Modus aktiv, der die App stummschaltet?',
     'Verzögert „Mitteilungen bündeln“ die Zustellung? Für wichtige Apps auf „Sofort“ stellen.',
     'Wurde die Seite wirklich über das Home-Bildschirm-Icon geöffnet (nicht im Safari-Tab)?',
-    'Wird immer dieselbe Adresse verwendet? <code>haushalt.co3d.eu</code> und <code>www.haushalt.co3d.eu</code> sind verschiedene Ursprünge.',
+    (host) =>
+      `Wird immer dieselbe Adresse verwendet? <code>${host}</code> und <code>www.${host}</code> sind verschiedene Ursprünge.`,
     'Läuft der Browser auf dem Desktop noch? Beendete Browser erhalten keine Push-Nachrichten.',
     'Nach einem iOS-Update: Web-App einmal öffnen und den Status erneut prüfen.',
   ];
@@ -353,7 +354,11 @@
   function renderChecklist() {
     const list = $('#checklist');
     if (!list) return;
-    list.innerHTML = CHECKLIST.map((item) => `<li>${item}</li>`).join('');
+    const host = String(window.location.host || '');
+    const escapedHost = host.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    list.innerHTML = CHECKLIST.map((item) =>
+      `<li>${typeof item === 'function' ? item(escapedHost) : item}</li>`,
+    ).join('');
   }
 
   async function refresh() {

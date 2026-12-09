@@ -12,6 +12,7 @@
   const nameInput = document.getElementById('name-input');
   const nameSave = document.getElementById('name-save');
   const sessionList = document.getElementById('session-list');
+  const favoriteList = document.getElementById('favorite-list');
   const toastEl = document.getElementById('toast');
   let toastTimer = null;
 
@@ -155,6 +156,50 @@
     }
   }
 
+  function renderFavorites(favorites) {
+    if (!favoriteList) return;
+    favoriteList.replaceChildren();
+    if (favorites.length === 0) {
+      favoriteList.append(
+        el('p', 'session-empty', 'Noch keine Favoriten. Tippe auf der Einkaufsliste auf den Stern.'),
+      );
+      return;
+    }
+
+    for (const name of favorites) {
+      const row = el('div', 'favorite-row');
+      row.append(el('span', 'favorite-name', name));
+      const remove = el('button', 'btn btn-ghost btn-small', 'Entfernen');
+      remove.type = 'button';
+      remove.addEventListener('click', async () => {
+        remove.disabled = true;
+        try {
+          const data = await api('/api/favorites', {
+            method: 'DELETE',
+            body: { name },
+          });
+          renderFavorites(data.favorites);
+          toast('Favorit entfernt.', 'success');
+        } catch (error) {
+          remove.disabled = false;
+          toast(error.message, 'error');
+        }
+      });
+      row.append(remove);
+      favoriteList.append(row);
+    }
+  }
+
+  async function loadFavorites() {
+    if (!favoriteList) return;
+    try {
+      const data = await api('/api/favorites');
+      renderFavorites(data.favorites);
+    } catch (error) {
+      favoriteList.replaceChildren(el('p', 'session-empty', error.message));
+    }
+  }
+
   function showSettings(settings) {
     if (nameInput) nameInput.value = settings.name || '';
     timeInput.value = settings.reminderTime;
@@ -230,4 +275,5 @@
 
   loadSettings();
   loadSessions();
+  loadFavorites();
 })();

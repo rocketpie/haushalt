@@ -52,9 +52,20 @@ CREATE TABLE IF NOT EXISTS list_entries (
   type       TEXT NOT NULL DEFAULT 'item' CHECK (type IN ('item', 'delimiter')),
   name       TEXT NOT NULL,
   position   REAL NOT NULL,
-  checked_at TEXT
+  checked_at TEXT,
+  client_id  TEXT
 );
 CREATE INDEX IF NOT EXISTS list_entries_position_idx ON list_entries (position, id);
+
+-- Per-user favourites. The name is a snapshot: renaming or deleting the live
+-- entry must not remove the favourite.
+CREATE TABLE IF NOT EXISTS favorites (
+  email      TEXT NOT NULL COLLATE NOCASE,
+  name       TEXT NOT NULL COLLATE NOCASE,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (email, name)
+);
+CREATE INDEX IF NOT EXISTS favorites_email_idx ON favorites (email);
 
 CREATE TABLE IF NOT EXISTS purchases (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -50,7 +50,7 @@ async function setup(env = {}) {
     NODE_ENV: 'test',
     DATA_DIR: dir,
     BASE_URL: '',
-    ADMIN_EMAIL: 'haushalt-admin@co3d.eu',
+    ADMIN_EMAIL: 'admin@example.com',
     HOUSEHOLD_TIMEZONE: 'Europe/Berlin',
     REMINDER_HOUR: '8',
     ...env,
@@ -151,9 +151,9 @@ test('a new database contains exactly the seeded admin', async () => {
   const { store } = await makeSetup();
   const users = store.listUsers();
   assert.equal(users.length, 1);
-  assert.equal(users[0].email, 'haushalt-admin@co3d.eu');
+  assert.equal(users[0].email, 'admin@example.com');
   assert.equal(users[0].is_admin, true);
-  assert.equal(store.getMeta('schema_version'), '3');
+  assert.equal(store.getMeta('schema_version'), '4');
 });
 
 test('magic link authorizes the browser token and logs the admin in', async () => {
@@ -165,7 +165,7 @@ test('magic link authorizes the browser token and logs the admin in', async () =
 
   const request = await api.request('/api/auth/request', {
     method: 'POST',
-    body: { email: 'haushalt-admin@co3d.eu' },
+    body: { email: 'admin@example.com' },
   });
   assert.equal(request.response.status, 200);
   assert.match(request.response.headers.get('set-cookie') || '', /haushalt_session=/);
@@ -181,7 +181,7 @@ test('magic link authorizes the browser token and logs the admin in', async () =
 
   const session = await api.request('/api/session');
   assert.equal(session.response.status, 200);
-  assert.equal(session.data.email, 'haushalt-admin@co3d.eu');
+  assert.equal(session.data.email, 'admin@example.com');
   assert.equal(session.data.isAdmin, true);
 
   const token = store.getSession(api.cookies.jar.get('haushalt_session'));
@@ -204,7 +204,7 @@ test('a link opened in another browser authorizes the requesting browser token',
 
   const request = await requestingBrowser.request('/api/auth/request', {
     method: 'POST',
-    body: { email: 'haushalt-admin@co3d.eu' },
+    body: { email: 'admin@example.com' },
   });
   assert.equal(request.response.status, 200);
 
@@ -247,7 +247,7 @@ test('unknown e-mail addresses get a generic answer and no mail', async () => {
 test('admins can edit the whitelist, normal users cannot, last admin is protected', async () => {
   const { client, loginAs, store } = await makeSetup();
   const admin = client();
-  await loginAs(admin, 'haushalt-admin@co3d.eu');
+  await loginAs(admin, 'admin@example.com');
 
   const added = await admin.request('/api/admin/users', {
     method: 'POST',
@@ -265,7 +265,7 @@ test('admins can edit the whitelist, normal users cannot, last admin is protecte
   const memberPage = await member.request('/admin/users');
   assert.equal(memberPage.response.status, 403);
 
-  const seededAdmin = store.findUserByEmail('haushalt-admin@co3d.eu');
+  const seededAdmin = store.findUserByEmail('admin@example.com');
   const demote = await admin.request(`/api/admin/users/${seededAdmin.id}`, {
     method: 'PATCH',
     body: { is_admin: false },
@@ -286,7 +286,7 @@ test('admins can edit the whitelist, normal users cannot, last admin is protecte
 test('shopping entries stay in the list until the purchase is completed', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const added = await api.request('/api/shopping', {
     method: 'POST',
@@ -349,10 +349,210 @@ test('shopping entries stay in the list until the purchase is completed', async 
   assert.equal(edited.data.purchase.total_price_cents, 3999);
 });
 
+test('a new database requires ADMIN_EMAIL but can still be created afterwards', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'haushalt-admin-'));
+  try {
+    const dbPath = path.join(dir, 'empty.sqlite');
+    assert.throws(
+      () => new Store({ dbPath, adminEmail: '', logger: silent }),
+      /ADMIN_EMAIL/,
+    );
+
+    const store = new Store({
+      dbPath,
+      adminEmail: 'admin@example.com',
+      logger: silent,
+    });
+    try {
+      assert.equal(store.listUsers().length, 1);
+      assert.equal(store.listUsers()[0].email, 'admin@example.com');
+    } finally {
+      store.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('unknown addresses become grouped registration requests that an admin approves', async () => {
+  const { client, loginAs, store, pushCalls } = await makeSetup();
+  const firstBrowser = client();
+  const secondBrowser = client();
+
+  for (const browser of [firstBrowser, secondBrowser]) {
+    const request = await browser.request('/api/auth/request', {
+      method: 'POST',
+      body: { email: 'new@example.org' },
+    });
+    assert.equal(request.response.status, 200);
+    assert.equal(request.data.devLink, undefined);
+    const pending = await browser.request('/api/auth/status');
+    assert.equal(pending.data.status, 'pending');
+  }
+
+  assert.equal(store.findUserByEmail('new@example.org'), null);
+  const registrationPushes = pushCalls.filter(
+    (call) => call.payload.tag === 'registration-new@example.org',
+  );
+  assert.equal(registrationPushes.length, 1);
+
+  const admin = client();
+  await loginAs(admin, 'admin@example.com');
+
+  const pending = await admin.request('/api/admin/sessions');
+  assert.equal(pending.data.pending.length, 1);
+  const group = pending.data.pending[0];
+  assert.equal(group.email, 'new@example.org');
+  assert.equal(group.registration, true);
+  assert.equal(group.tokenIds.length, 2);
+
+  const token = store.getLoginTokenById(group.tokenIds[0]);
+  const hours = (Date.parse(token.expires_at) - Date.parse(token.created_at)) / 3_600_000;
+  assert.ok(hours > 23 && hours <= 24, `expected a 24 hour request, got ${hours} hours`);
+
+  const approved = await admin.request('/api/admin/sessions/approve', {
+    method: 'POST',
+    body: { email: 'new@example.org' },
+  });
+  assert.equal(approved.response.status, 200);
+  assert.equal(approved.data.createdUser, true);
+
+  const user = store.findUserByEmail('new@example.org');
+  assert.ok(user);
+  assert.equal(user.is_admin, false);
+
+  for (const browser of [firstBrowser, secondBrowser]) {
+    const session = await browser.request('/api/session');
+    assert.equal(session.response.status, 200);
+    assert.equal(session.data.email, 'new@example.org');
+  }
+
+  const afterApprove = await admin.request('/api/admin/sessions');
+  assert.equal(afterApprove.data.pending.length, 0);
+});
+
+test('favorites are per user and survive deleting or renaming the entry', async () => {
+  const { client, loginAs } = await makeSetup();
+  const admin = client();
+  await loginAs(admin, 'admin@example.com');
+
+  const milk = await admin.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Milch' },
+  });
+  const bread = await admin.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Brot' },
+  });
+
+  const first = await admin.request('/api/favorites/toggle', {
+    method: 'POST',
+    body: { name: 'Milch' },
+  });
+  assert.equal(first.response.status, 200);
+  assert.equal(first.data.favorited, true);
+  assert.deepEqual(first.data.favorites, ['Milch']);
+
+  const beforeSecondToggle = await admin.request('/api/shopping');
+  await admin.request('/api/favorites/toggle', { method: 'POST', body: { name: 'Brot' } });
+  const afterSecondToggle = await admin.request('/api/shopping');
+  assert.equal(afterSecondToggle.data.version, beforeSecondToggle.data.version);
+
+  const shopping = await admin.request('/api/shopping');
+  assert.deepEqual(shopping.data.favorites, ['Brot', 'Milch']);
+
+  await admin.request(`/api/shopping/${milk.data.entry.id}`, { method: 'DELETE' });
+  await admin.request(`/api/shopping/${bread.data.entry.id}`, {
+    method: 'PATCH',
+    body: { name: 'Vollkornbrot' },
+  });
+
+  const after = await admin.request('/api/favorites');
+  assert.deepEqual(after.data.favorites, ['Brot', 'Milch']);
+
+  const page = await admin.request('/einstellungen');
+  assert.match(page.data, /id="favorite-list"/);
+
+  const removed = await admin.request('/api/favorites', {
+    method: 'DELETE',
+    body: { name: 'Milch' },
+  });
+  assert.deepEqual(removed.data.favorites, ['Brot']);
+
+  const member = client();
+  await admin.request('/api/admin/users', {
+    method: 'POST',
+    body: { email: 'member@example.org' },
+  });
+  await loginAs(member, 'member@example.org');
+  const memberFavorites = await member.request('/api/favorites');
+  assert.deepEqual(memberFavorites.data.favorites, []);
+});
+
+test('offline sync rejects a stale revision and add retries stay idempotent', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'admin@example.com');
+
+  const empty = await api.request('/api/shopping');
+  const emptyVersion = empty.data.version;
+  assert.ok(emptyVersion >= 1);
+
+  const online = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Reis' },
+  });
+  assert.ok(online.response.status === 201);
+
+  const stale = await api.request('/api/shopping/sync', {
+    method: 'POST',
+    body: {
+      base_version: emptyVersion,
+      operations: [{ op: 'add', client_id: 'client-a', name: 'Nudeln' }],
+    },
+  });
+  assert.equal(stale.response.status, 409);
+  assert.match(stale.data.error, /geändert/);
+
+  const current = await api.request('/api/shopping');
+  const synced = await api.request('/api/shopping/sync', {
+    method: 'POST',
+    body: {
+      base_version: current.data.version,
+      operations: [
+        { op: 'add', client_id: 'client-b', name: 'Nudeln', checked: true },
+        {
+          op: 'check',
+          id: current.data.entries.find((entry) => entry.name === 'Reis').id,
+          checked: true,
+        },
+      ],
+    },
+  });
+  assert.equal(synced.response.status, 200);
+  assert.ok(synced.data.version > current.data.version);
+  const noodles = synced.data.entries.find((entry) => entry.name === 'Nudeln');
+  assert.ok(noodles);
+  assert.equal(noodles.client_id, 'client-b');
+  assert.ok(noodles.checked_at);
+  assert.deepEqual(synced.data.mapping, [{ client_id: 'client-b', id: noodles.id }]);
+
+  const retry = await api.request('/api/shopping/sync', {
+    method: 'POST',
+    body: {
+      base_version: synced.data.version,
+      operations: [{ op: 'add', client_id: 'client-b', name: 'Nudeln', checked: true }],
+    },
+  });
+  assert.equal(retry.response.status, 200);
+  assert.equal(retry.data.entries.filter((entry) => entry.name === 'Nudeln').length, 1);
+  assert.deepEqual(retry.data.mapping, [{ client_id: 'client-b', id: noodles.id }]);
+});
+
 test('delimiters are list entries, survive completion with items and vanish when empty', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   async function add(name) {
     const response = await api.request('/api/shopping', { method: 'POST', body: { name } });
@@ -405,7 +605,7 @@ test('delimiters are list entries, survive completion with items and vanish when
 test('changes are grouped by actor and can be restored transactionally', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   await api.request('/api/settings', {
     method: 'PATCH',
@@ -449,7 +649,7 @@ test('changes are grouped by actor and can be restored transactionally', async (
 test('todos can be reordered by position', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const first = await api.request('/api/todos', { method: 'POST', body: { title: 'Erstens' } });
   const second = await api.request('/api/todos', { method: 'POST', body: { title: 'Zweitens' } });
@@ -471,7 +671,7 @@ test('todos can be reordered by position', async () => {
 test('settings store the display name for the assistant and changes page', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const saved = await api.request('/api/settings', {
     method: 'PATCH',
@@ -487,23 +687,23 @@ test('settings store the display name for the assistant and changes page', async
 test('preparing a purchase suggests due products and groups the list by market areas', async () => {
   const { store, client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   for (const day of ['2026-11-01', '2026-11-10', '2026-11-19']) {
     const { entry } = store.addShoppingEntry({
       name: 'Milch',
-      email: 'haushalt-admin@co3d.eu',
+      email: 'admin@example.com',
     });
     store.updateShoppingEntry({
       id: entry.id,
       checked: true,
-      email: 'haushalt-admin@co3d.eu',
+      email: 'admin@example.com',
     });
     store.completeShopping({
       purchasedOn: day,
       market: 'Rewe',
       totalPriceCents: null,
-      email: 'haushalt-admin@co3d.eu',
+      email: 'admin@example.com',
     });
   }
 
@@ -532,7 +732,7 @@ test('preparing a purchase suggests due products and groups the list by market a
 test('step 2 prepares the current list even when step 1 has no due products', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   await api.request('/api/shopping', { method: 'POST', body: { name: 'Apfel' } });
   await api.request('/api/shopping', { method: 'POST', body: { name: 'Spülmittel' } });
@@ -555,7 +755,7 @@ test('step 2 prepares the current list even when step 1 has no due products', as
 test('shopping and todos live on separate pages', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const shopping = await api.request('/einkauf');
   assert.equal(shopping.response.status, 200);
@@ -584,7 +784,7 @@ test('shopping and todos live on separate pages', async () => {
 test('todos accept dates and keep completion history', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const invalid = await api.request('/api/todos', {
     method: 'POST',
@@ -639,12 +839,12 @@ test('due todos produce exactly one reminder at the configured hour', async () =
   const overdue = store.addTodo({
     title: 'Überfällig',
     dueDate: '2026-12-04',
-    email: 'haushalt-admin@co3d.eu',
+    email: 'admin@example.com',
   });
   const future = store.addTodo({
     title: 'Zukunft',
     dueDate: '2026-12-06',
-    email: 'haushalt-admin@co3d.eu',
+    email: 'admin@example.com',
   });
 
   const first = await reminders.checkNow(noon);
@@ -662,7 +862,7 @@ test('due todos produce exactly one reminder at the configured hour', async () =
   const dueToday = store.addTodo({
     title: 'Heute',
     dueDate: localDate('Europe/Berlin', early),
-    email: 'haushalt-admin@co3d.eu',
+    email: 'admin@example.com',
   });
   const beforeEight = await reminders.checkNow(early);
   assert.equal(beforeEight.checked, 0);
@@ -687,13 +887,13 @@ test('each household member gets reminders at their own configured time', async 
   const todo = store.addTodo({
     title: 'Heute fällig',
     dueDate: today,
-    email: 'haushalt-admin@co3d.eu',
+    email: 'admin@example.com',
   });
 
   const beforeMember = await reminders.checkNow(new Date('2026-12-05T16:00:00Z')); // 17:00 Berlin
   assert.equal(beforeMember.checked, 1);
   assert.equal(beforeMember.sent, 1);
-  assert.equal(pushCalls.filter((call) => call.email === 'haushalt-admin@co3d.eu').length, 1);
+  assert.equal(pushCalls.filter((call) => call.email === 'admin@example.com').length, 1);
   assert.equal(pushCalls.filter((call) => call.email === 'member@example.org').length, 0);
 
   const stillBeforeMember = await reminders.checkNow(new Date('2026-12-05T17:10:00Z')); // 18:10 Berlin
@@ -714,7 +914,7 @@ test('each household member gets reminders at their own configured time', async 
 test('push subscriptions are stored and test notifications use them', async () => {
   const { client, loginAs, store, pushCalls } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const config = await api.request('/api/push/config');
   assert.equal(config.response.status, 200);
@@ -754,7 +954,7 @@ test('notification troubleshooting is a section on the settings page', async () 
   assert.equal(blocked.response.headers.get('location'), '/login');
 
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const redirect = await api.request('/benachrichtigungen');
   assert.equal(redirect.response.status, 302);
@@ -779,7 +979,7 @@ test('push status reports server-side subscriptions without exposing endpoints',
   assert.equal(unauthorized.response.status, 401);
 
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const empty = await api.request('/api/push/status');
   assert.equal(empty.response.status, 200);
@@ -808,7 +1008,7 @@ test('push status reports server-side subscriptions without exposing endpoints',
 test('users can configure an individual reminder time on the settings page', async () => {
   const { client, loginAs, store } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const page = await api.request('/einstellungen');
   assert.equal(page.response.status, 200);
@@ -835,7 +1035,7 @@ test('users can configure an individual reminder time on the settings page', asy
   assert.equal(saved.response.status, 200);
   assert.equal(saved.data.reminderTime, '07:30');
   assert.equal(saved.data.customReminderTime, true);
-  assert.equal(store.getUserSettings('haushalt-admin@co3d.eu').reminder_minute, 30);
+  assert.equal(store.getUserSettings('admin@example.com').reminder_minute, 30);
 
   const pushStatus = await api.request('/api/push/status');
   assert.equal(pushStatus.data.reminderHour, 7);
@@ -854,7 +1054,7 @@ test('users can configure an individual reminder time on the settings page', asy
 test('sessions last a year, are listed, and can be revoked by their owner', async () => {
   const { client, loginAs, store } = await makeSetup();
   const first = client();
-  await loginAs(first, 'haushalt-admin@co3d.eu');
+  await loginAs(first, 'admin@example.com');
 
   const listed = await first.request('/api/sessions');
   assert.equal(listed.response.status, 200);
@@ -867,7 +1067,7 @@ test('sessions last a year, are listed, and can be revoked by their owner', asyn
   assert.ok(days > 364 && days <= 366, `expected a one-year session, got ${days} days`);
 
   const second = client();
-  await loginAs(second, 'haushalt-admin@co3d.eu');
+  await loginAs(second, 'admin@example.com');
 
   const both = await first.request('/api/sessions');
   assert.equal(both.data.sessions.length, 2);
@@ -889,7 +1089,7 @@ test('sessions last a year, are listed, and can be revoked by their owner', asyn
 test('admins can list sessions and pending requests, then approve or remove them', async () => {
   const { client, loginAs } = await makeSetup();
   const admin = client();
-  await loginAs(admin, 'haushalt-admin@co3d.eu');
+  await loginAs(admin, 'admin@example.com');
 
   await admin.request('/api/admin/users', {
     method: 'POST',
@@ -914,7 +1114,8 @@ test('admins can list sessions and pending requests, then approve or remove them
   assert.equal(before.data.pending.length, 1);
   assert.equal(before.data.sessions.length, 1);
   assert.equal(before.data.pending[0].email, 'member@example.org');
-  const pendingId = before.data.pending[0].id;
+  assert.equal(before.data.pending[0].registration, false);
+  const pendingId = before.data.pending[0].tokenIds[0];
 
   const stillPending = await member.request('/api/session');
   assert.equal(stillPending.response.status, 401);
@@ -939,7 +1140,7 @@ test('admins can list sessions and pending requests, then approve or remove them
     (session) => session.email === 'member@example.org',
   );
   const adminToken = afterApprove.data.sessions.find(
-    (session) => session.email === 'haushalt-admin@co3d.eu',
+    (session) => session.email === 'admin@example.com',
   );
 
   const forbiddenDelete = await member.request(`/api/admin/sessions/${adminToken.id}`, {
@@ -962,9 +1163,12 @@ test('admins can list sessions and pending requests, then approve or remove them
   });
   const pendingAgain = await admin.request('/api/admin/sessions');
   assert.equal(pendingAgain.data.pending.length, 1);
-  const discarded = await admin.request(`/api/admin/sessions/${pendingAgain.data.pending[0].id}`, {
-    method: 'DELETE',
-  });
+  const discarded = await admin.request(
+    `/api/admin/sessions/${pendingAgain.data.pending[0].tokenIds[0]}`,
+    {
+      method: 'DELETE',
+    },
+  );
   assert.equal(discarded.response.status, 200);
   const discardedStatus = await secondMember.request('/api/auth/status');
   assert.equal(discardedStatus.data.status, 'none');
@@ -988,7 +1192,7 @@ test('health reports mail configuration and SMTP_PASS_B64 decodes', async () => 
 test('mutating requests with a foreign origin are rejected', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const rejected = await api.request('/api/shopping', {
     method: 'POST',
@@ -1001,8 +1205,8 @@ test('mutating requests with a foreign origin are rejected', async () => {
 test('assistant applies breakfast suggestions from purchase history directly', async () => {
   const { store, client, loginAs } = await makeSetup();
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
-  store.setUserName('haushalt-admin@co3d.eu', 'Lars');
+  await loginAs(api, 'admin@example.com');
+  store.setUserName('admin@example.com', 'Lars');
 
   let day = 1;
   for (const [name, times] of [
@@ -1014,18 +1218,18 @@ test('assistant applies breakfast suggestions from purchase history directly', a
     for (let index = 0; index < times; index += 1) {
       const { entry } = store.addShoppingEntry({
         name,
-        email: 'haushalt-admin@co3d.eu',
+        email: 'admin@example.com',
       });
       store.updateShoppingEntry({
         id: entry.id,
         checked: true,
-        email: 'haushalt-admin@co3d.eu',
+        email: 'admin@example.com',
       });
       store.completeShopping({
         purchasedOn: `2026-11-${String(day).padStart(2, '0')}`,
         market: 'Rewe',
         totalPriceCents: null,
-        email: 'haushalt-admin@co3d.eu',
+        email: 'admin@example.com',
       });
       day += 1;
     }
@@ -1072,7 +1276,7 @@ test('assistant endpoints require authorization', async () => {
 test('assistant can be disabled while the add composer remains', async () => {
   const { client, loginAs } = await makeSetup({ ASSISTANT_PROVIDER: 'none' });
   const api = client();
-  await loginAs(api, 'haushalt-admin@co3d.eu');
+  await loginAs(api, 'admin@example.com');
 
   const response = await api.request('/api/assistant', {
     method: 'POST',

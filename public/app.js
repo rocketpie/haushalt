@@ -4,17 +4,71 @@
   const $ = (selector) => document.querySelector(selector);
   const TRASH_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const DRAG_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M8 7h.01M8 12h.01M8 17h.01M16 7h.01M16 12h.01M16 17h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>`;
+  const STAR_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="m12 4 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.6-4.8 2.6.9-5.4L4.2 9.7l5.4-.8L12 4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
 
   const state = {
     shopping: null,
     todos: null,
   };
 
+  // Offline state is per user so two accounts in one browser never share a
+  // queue or a cached list.
+  const userKey = encodeURIComponent(document.body.dataset.email || 'guest');
+  const cacheKey = `haushalt:offline:${userKey}`;
+  const queueKey = `haushalt:offline:${userKey}:queue`;
+
+  function readStoredJson(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writeStoredJson(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // A full or blocked localStorage must not break online use.
+    }
+  }
+
+  function readQueue() {
+    const queue = readStoredJson(queueKey, []);
+    return Array.isArray(queue) ? queue : [];
+  }
+
+  function saveQueue(queue) {
+    writeStoredJson(queueKey, queue);
+  }
+
+  function saveShoppingCache() {
+    if (state.shopping) writeStoredJson(cacheKey, state.shopping);
+  }
+
+  function readShoppingCache() {
+    return readStoredJson(cacheKey, null);
+  }
+
+  function nameKey(value) {
+    return String(value || '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+  }
+
+  function newClientId() {
+    if (window.crypto?.randomUUID) return window.crypto.randomUUID();
+    return `c-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+
   const hasShopping = Boolean($('#einkauf'));
   const hasTodos = Boolean($('#todos'));
 
   const toastEl = $('#toast');
   let toastTimer = null;
+  let offlineNoticeShown = false;
 
   function toast(message, tone = 'info') {
     if (!toastEl) return;
@@ -44,7 +98,10 @@
       throw new Error('Bitte melde dich erneut an.');
     }
     if (!response.ok) {
-      throw new Error(data.error || 'Die Anfrage ist fehlgeschlagen.');
+      const error = new Error(data.error || 'Die Anfrage ist fehlgeschlagen.');
+      error.status = response.status;
+      error.data = data;
+      throw error;
     }
     return data;
   }
@@ -182,22 +239,25 @@
     const emptyEl = $('#shopping-empty');
     const countEl = $('#shopping-count');
     const suggestionsEl = $('#shopping-suggestions');
+    const favorites = new Set((data.favorites || []).map(nameKey));
 
     activeEl.replaceChildren();
-    const openCount = data.entries.filter(
+    const entries = data.entries || [];
+    const openCount = entries.filter(
       (entry) => entry.type === 'item' && !entry.checked_at,
     ).length;
     countEl.textContent = String(openCount);
 
-    for (const entry of data.entries) {
+    for (const entry of entries) {
       const delimiter = entry.type === 'delimiter';
       const checked = Boolean(entry.checked_at);
       const row = el(
         'div',
         `item${delimiter ? ' item--delimiter' : ''}${checked ? ' item--done' : ''}`,
       );
-      row.dataset.id = String(entry.id);
-      row.append(dragHandle());
+      const pending = Boolean(entry.pending);
+      row.dataset.id = pending ? `local:${entry.client_id}` : String(entry.id);
+      if (!pending) row.append(dragHandle());
 
       if (!delimiter) {
         const label = el('label', 'check');
@@ -208,23 +268,8 @@
           'aria-label',
           checked ? `${entry.name} wieder öffnen` : `${entry.name} abhaken`,
         );
-        checkbox.addEventListener('change', async () => {
-          checkbox.disabled = true;
-          try {
-            await api(`/api/shopping/${entry.id}`, {
-              method: 'PATCH',
-              body: { checked: checkbox.checked },
-            });
-            await loadShopping();
-            toast(
-              checkbox.checked ? `„${entry.name}“ abgehakt.` : `„${entry.name}“ ist wieder offen.`,
-              'success',
-            );
-          } catch (error) {
-            checkbox.checked = checked;
-            checkbox.disabled = false;
-            toast(error.message, 'error');
-          }
+        checkbox.addEventListener('change', () => {
+          toggleChecked(entry, checkbox.checked, checkbox);
         });
         label.append(checkbox);
         row.append(label);
@@ -232,52 +277,83 @@
 
       row.append(el('span', 'item-name', entry.name));
 
-      const toggle = el(
-        'button',
-        `item-toggle${delimiter ? ' is-active' : ''}`,
-        '#',
-      );
-      toggle.type = 'button';
-      toggle.title = delimiter ? 'Als Artikel' : 'Als Abschnitt';
-      toggle.setAttribute(
-        'aria-label',
-        delimiter ? `„${entry.name}“ als Artikel` : `„${entry.name}“ als Abschnitt`,
-      );
-      toggle.addEventListener('click', async () => {
-        toggle.disabled = true;
-        try {
-          await api(`/api/shopping/${entry.id}`, {
-            method: 'PATCH',
-            body: { type: delimiter ? 'item' : 'delimiter' },
-          });
-          await loadShopping();
-        } catch (error) {
-          toggle.disabled = false;
-          toast(error.message, 'error');
-        }
-      });
-      row.append(toggle);
-
-      row.append(
-        deleteButton(`„${entry.name}“ löschen`, async () => {
-          if (!window.confirm(`„${entry.name}“ löschen?`)) return;
+      if (!delimiter) {
+        const favorited = favorites.has(nameKey(entry.name));
+        const star = el('button', `favorite-btn${favorited ? ' is-active' : ''}`, STAR_ICON);
+        star.type = 'button';
+        star.title = favorited ? 'Favorit entfernen' : 'Als Favorit markieren';
+        star.setAttribute('aria-label', star.title);
+        star.setAttribute('aria-pressed', favorited ? 'true' : 'false');
+        star.addEventListener('click', async () => {
+          star.disabled = true;
           try {
-            await api(`/api/shopping/${entry.id}`, { method: 'DELETE' });
-            await loadShopping();
-            toast('Eintrag gelöscht.', 'success');
+            const result = await api('/api/favorites/toggle', {
+              method: 'POST',
+              body: { name: entry.name },
+            });
+            state.shopping.favorites = result.favorites;
+            saveShoppingCache();
+            renderShopping();
+            toast(
+              result.favorited ? `„${entry.name}“ ist jetzt ein Favorit.` : 'Favorit entfernt.',
+              'success',
+            );
           } catch (error) {
+            star.disabled = false;
             toast(error.message, 'error');
           }
-        }),
-      );
+        });
+        row.append(star);
+      }
+
+      if (!pending) {
+        const toggle = el(
+          'button',
+          `item-toggle${delimiter ? ' is-active' : ''}`,
+          '#',
+        );
+        toggle.type = 'button';
+        toggle.title = delimiter ? 'Als Artikel' : 'Als Abschnitt';
+        toggle.setAttribute(
+          'aria-label',
+          delimiter ? `„${entry.name}“ als Artikel` : `„${entry.name}“ als Abschnitt`,
+        );
+        toggle.addEventListener('click', async () => {
+          toggle.disabled = true;
+          try {
+            await api(`/api/shopping/${entry.id}`, {
+              method: 'PATCH',
+              body: { type: delimiter ? 'item' : 'delimiter' },
+            });
+            await loadShopping();
+          } catch (error) {
+            toggle.disabled = false;
+            toast(error.message, 'error');
+          }
+        });
+        row.append(toggle);
+
+        row.append(
+          deleteButton(`„${entry.name}“ löschen`, async () => {
+            if (!window.confirm(`„${entry.name}“ löschen?`)) return;
+            try {
+              await api(`/api/shopping/${entry.id}`, { method: 'DELETE' });
+              await loadShopping();
+              toast('Eintrag gelöscht.', 'success');
+            } catch (error) {
+              toast(error.message, 'error');
+            }
+          }),
+        );
+      }
 
       activeEl.append(row);
     }
 
-    emptyEl.hidden = data.entries.length !== 0;
+    emptyEl.hidden = entries.length !== 0;
 
     suggestionsEl.replaceChildren();
-    for (const name of data.suggestions) {
+    for (const name of data.suggestions || []) {
       const option = document.createElement('option');
       option.value = name;
       suggestionsEl.append(option);
@@ -286,10 +362,193 @@
 
   async function loadShopping() {
     state.shopping = await api('/api/shopping');
+    offlineNoticeShown = false;
+    saveShoppingCache();
     renderShopping();
   }
 
+  function applyOfflineCheck(entry, checked, previousCheckedAt) {
+    entry.checked_at = checked ? previousCheckedAt || new Date().toISOString() : null;
+    const queue = readQueue();
+    const existing = queue.findIndex(
+      (operation) => operation.op === 'check' && operation.id === entry.id,
+    );
+    const operation = { op: 'check', id: entry.id, checked };
+    if (existing >= 0) queue[existing] = operation;
+    else queue.push(operation);
+    saveQueue(queue);
+    saveShoppingCache();
+    renderShopping();
+    toast('Offline gespeichert. Wird übertragen, sobald du wieder online bist.', 'info');
+  }
+
+  async function toggleChecked(entry, checked, checkbox) {
+    const previousCheckedAt = entry.checked_at;
+
+    // A locally added item is still part of its queued add operation. Toggling
+    // it updates that operation instead of queuing a check with no server id.
+    if (entry.pending) {
+      entry.checked_at = checked ? new Date().toISOString() : null;
+      const queue = readQueue();
+      const operation = queue.find(
+        (candidate) => candidate.op === 'add' && candidate.client_id === entry.client_id,
+      );
+      if (operation) {
+        operation.checked = checked;
+        saveQueue(queue);
+      }
+      saveShoppingCache();
+      renderShopping();
+      if (navigator.onLine) syncShopping();
+      return;
+    }
+
+    if (!navigator.onLine) {
+      applyOfflineCheck(entry, checked, previousCheckedAt);
+      return;
+    }
+
+    checkbox.disabled = true;
+    try {
+      await api(`/api/shopping/${entry.id}`, {
+        method: 'PATCH',
+        body: { checked },
+      });
+      await loadShopping();
+      toast(checked ? `„${entry.name}“ abgehakt.` : `„${entry.name}“ ist wieder offen.`, 'success');
+    } catch (error) {
+      checkbox.disabled = false;
+      if (error.status) {
+        checkbox.checked = Boolean(previousCheckedAt);
+        toast(error.message, 'error');
+        return;
+      }
+      // The request never reached the server. Keep the local state and retry.
+      checkbox.checked = checked;
+      applyOfflineCheck(entry, checked, previousCheckedAt);
+    }
+  }
+
+  function addOfflineItem(name) {
+    const data = state.shopping;
+    if (!data) return false;
+    if (!Array.isArray(data.entries)) data.entries = [];
+    const duplicate = data.entries.some(
+      (entry) =>
+        entry.type === 'item' && !entry.checked_at && nameKey(entry.name) === nameKey(name),
+    );
+    if (duplicate) return false;
+
+    const clientId = newClientId();
+    const maxPosition = data.entries.reduce(
+      (max, entry) => Math.max(max, Number(entry.position) || 0),
+      -1,
+    );
+    data.entries.push({
+      id: null,
+      type: 'item',
+      name,
+      position: maxPosition + 1,
+      checked_at: null,
+      client_id: clientId,
+      pending: true,
+    });
+    const queue = readQueue();
+    queue.push({ op: 'add', client_id: clientId, name, checked: false });
+    saveQueue(queue);
+    saveShoppingCache();
+    renderShopping();
+    return true;
+  }
+
+  async function syncShopping() {
+    const queue = readQueue();
+    if (queue.length === 0) return false;
+    const cached = readShoppingCache();
+
+    let response;
+    try {
+      response = await fetch('/api/shopping/sync', {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_version: cached?.version ?? null,
+          operations: queue,
+        }),
+        cache: 'no-store',
+      });
+    } catch {
+      return false;
+    }
+
+    if (response.status === 401) {
+      window.location.assign('/login');
+      return true;
+    }
+
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 409) {
+      // Deliberately simple conflict handling: drop the queue and show the
+      // server's list. The alternative is a merge UI that the household does
+      // not need.
+      saveQueue([]);
+      state.shopping = {
+        ...(cached || {}),
+        entries: data.entries || [],
+        version: data.version,
+        suggestions: cached?.suggestions || [],
+        markets: cached?.markets || [],
+        favorites: cached?.favorites || [],
+        today: cached?.today || '',
+      };
+      saveShoppingCache();
+      renderShopping();
+      toast(
+        'Die Liste wurde inzwischen an anderer Stelle geändert. Deine Offline-Änderungen wurden verworfen.',
+        'error',
+      );
+      return true;
+    }
+    if (!response.ok) {
+      toast(data.error || 'Die Synchronisierung ist fehlgeschlagen.', 'error');
+      return true;
+    }
+
+    saveQueue([]);
+    await loadShopping();
+    toast('Offline-Änderungen übertragen.', 'success');
+    return true;
+  }
+
+  async function refreshShopping() {
+    if (readQueue().length > 0) {
+      const synced = await syncShopping();
+      if (synced) return;
+    }
+
+    try {
+      await loadShopping();
+    } catch (error) {
+      const cached = readShoppingCache();
+      if (cached) {
+        state.shopping = cached;
+        renderShopping();
+        if (!offlineNoticeShown) {
+          offlineNoticeShown = true;
+          toast('Offline – du siehst den zuletzt gespeicherten Stand.', 'info');
+        }
+      } else {
+        toast(error.message, 'error');
+      }
+    }
+  }
+
   async function reorderShopping(ids) {
+    if (readQueue().some((operation) => operation.op === 'add')) {
+      toast('Sortieren ist erst nach dem Abgleich der Offline-Artikel möglich.', 'info');
+      await refreshShopping();
+      return;
+    }
     try {
       const result = await api('/api/shopping/reorder', { method: 'POST', body: { ids } });
       state.shopping = { ...state.shopping, entries: result.entries };
@@ -693,7 +952,7 @@
 
   async function loadAll() {
     const jobs = [];
-    if (hasShopping) jobs.push(loadShopping());
+    if (hasShopping) jobs.push(refreshShopping());
     if (hasTodos) jobs.push(loadTodos());
     await Promise.all(jobs);
   }
@@ -785,14 +1044,37 @@
         await api('/api/todos', { method: 'POST', body: { title: text } });
         toast('To-do hinzugefügt.', 'success');
       } else {
-        const result = await api('/api/shopping', { method: 'POST', body: { name: text } });
-        toast(
-          result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.',
-          'success',
-        );
+        let queuedOffline = false;
+        if (navigator.onLine) {
+          try {
+            const result = await api('/api/shopping', { method: 'POST', body: { name: text } });
+            toast(
+              result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.',
+              'success',
+            );
+          } catch (error) {
+            if (error.status) throw error;
+            queuedOffline = addOfflineItem(text);
+            toast(
+              queuedOffline
+                ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
+                : 'Steht schon auf der Liste.',
+              queuedOffline ? 'success' : 'info',
+            );
+          }
+        } else {
+          queuedOffline = addOfflineItem(text);
+          toast(
+            queuedOffline
+              ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
+              : 'Steht schon auf der Liste.',
+            queuedOffline ? 'success' : 'info',
+          );
+        }
+        if (queuedOffline && navigator.onLine) await syncShopping();
       }
       composerText.value = '';
-      await loadAll();
+      if (readQueue().length === 0) await loadAll();
       composerText.focus();
     } catch (error) {
       toast(error.message, 'error');
@@ -825,6 +1107,11 @@
 
   if (hasShopping) makeSortable($('#shopping-active'), reorderShopping);
   if (hasTodos) makeSortable($('#todo-active'), reorderTodos);
+
+  // iOS has no Background Sync, so the app retries on these explicit events.
+  window.addEventListener('online', () => {
+    loadAll().catch(() => {});
+  });
 
   loadAll().catch((error) => toast(error.message, 'error'));
 

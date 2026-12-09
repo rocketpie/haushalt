@@ -119,7 +119,10 @@
       approve.addEventListener('click', async () => {
         approve.disabled = true;
         try {
-          await api(`/api/admin/sessions/${request.id}/approve`, { method: 'POST' });
+          await api('/api/admin/sessions/approve', {
+            method: 'POST',
+            body: { email: request.email },
+          });
           await load();
           toast(`Anfrage von ${request.email} freigegeben.`, 'success');
         } catch (error) {
@@ -134,7 +137,9 @@
         if (!window.confirm(`Anmeldeanfrage von „${request.email}“ verwerfen?`)) return;
         remove.disabled = true;
         try {
-          await api(`/api/admin/sessions/${request.id}`, { method: 'DELETE' });
+          for (const tokenId of request.tokenIds) {
+            await api(`/api/admin/sessions/${tokenId}`, { method: 'DELETE' });
+          }
           await load();
           toast('Anmeldeanfrage verworfen.', 'success');
         } catch (error) {
@@ -147,9 +152,10 @@
         sessionRow({
           title: request.email,
           meta: [
-            `Angefragt: ${formatDateTime(request.created_at)}`,
-            `Läuft ab: ${formatDateTime(request.expires_at)}`,
-            describeDevice(request.user_agent),
+            request.registration ? 'Neue Adresse · Registrierung' : 'Neue Anmeldung',
+            `Angefragt: ${formatDateTime(request.createdAt)}`,
+            `Läuft ab: ${formatDateTime(request.expiresAt)}`,
+            describeDevice(request.userAgent),
           ],
           actions: [approve, remove],
         }),

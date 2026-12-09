@@ -10,8 +10,8 @@ an account with Mozilla.
 
 What is required in practice:
 
-1. **HTTPS on the public hostname.** `https://haushalt.co3d.eu` is fine. Push
-   APIs and service workers are not available on plain HTTP (except
+1. **HTTPS on the public hostname.** For example `https://haushalt.example.com`.
+   Push APIs and service workers are not available on plain HTTP (except
    `localhost` during development).
 2. **A service worker** at the site root. This repository ships `public/sw.js`.
 3. **A user gesture for the permission prompt.** Browsers no longer allow an
@@ -80,6 +80,20 @@ the place to send a test notification:
 - The page re-checks the state when it becomes visible again, so returning from
   the iOS Settings app or from "Add to Home Screen" updates the UI.
 
+## Registration requests
+
+When an unknown address requests a login, the app creates an open registration
+request for 24 hours and sends one push to every admin:
+
+- title "Haushalt · Neue Registrierung",
+- link to `/admin/sessions`,
+- stable tag per address, so a retry replaces the notification instead of
+  stacking another one.
+
+The push is only sent for the first open request of an address. Approving the
+request in `/admin/sessions` creates the user and authorizes the waiting
+browsers; see [authorization.md](authorization.md).
+
 ## Reminder semantics
 
 The server checks once per minute. A To-do produces a reminder for each
@@ -114,8 +128,9 @@ they do not shift with time zone conversions.
 - On iOS, push only works after adding the site to the Home Screen. Check the
   device's notification settings if the prompt never appears.
 - Private/incognito windows may not support persistent push subscriptions.
-- Notification permission is per browser and per origin. `haushalt.co3d.eu` and
-  `www.haushalt.co3d.eu` are different origins; use one canonical hostname.
+- Notification permission is per browser and per origin. `haushalt.example.com`
+  and `www.haushalt.example.com` are different origins; use one canonical
+  hostname.
 - Some corporate networks block the browser push endpoints. This is outside the
   app's control.
 
@@ -135,7 +150,7 @@ they do not shift with time zone conversions.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `VAPID_SUBJECT` | `mailto:haushalt-admin@co3d.eu` | Contact URI sent to push services. |
+| `VAPID_SUBJECT` | `mailto:<ADMIN_EMAIL>` | Contact URI sent to push services. |
 | `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | generated | Optional externally supplied key pair. |
 | `HOUSEHOLD_TIMEZONE` | `Europe/Berlin` | Time zone for due dates and reminder hour. |
 | `REMINDER_HOUR` | `8` | Default local hour; each user can override it in `/einstellungen`. |

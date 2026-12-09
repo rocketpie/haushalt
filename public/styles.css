@@ -1528,6 +1528,42 @@ input[type="checkbox"] {
   opacity: 1;
 }
 
+.favorite-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.45;
+  transition: background 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.favorite-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.favorite-btn:hover {
+  background: var(--surface-2);
+  color: var(--accent);
+  opacity: 1;
+}
+
+.favorite-btn.is-active {
+  color: var(--accent);
+  opacity: 1;
+}
+
+.favorite-btn.is-active svg {
+  fill: currentColor;
+}
+
 .item--delimiter {
   margin-top: 12px;
   border-bottom-color: transparent;
@@ -2042,6 +2078,28 @@ input[type="checkbox"] {
   color: var(--muted);
   font-size: 0.86rem;
   text-align: center;
+}
+
+.favorite-list {
+  display: grid;
+  gap: 8px;
+}
+
+.favorite-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+}
+
+.favorite-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 0.9rem;
 }
 
 .checkbox-label {
