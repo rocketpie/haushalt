@@ -472,6 +472,7 @@ test('favorites are per user and survive deleting or renaming the entry', async 
 
   const page = await admin.request('/einstellungen');
   assert.match(page.data, /id="favorite-list"/);
+  assert.match(page.data, /Version \d+\.\d+\.\d+/);
 
   const removed = await admin.request('/api/favorites', {
     method: 'DELETE',

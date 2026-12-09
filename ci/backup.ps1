@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     The host exposes each website data directory read-only through the
-    website-backup account. This script copies
+    configured backup user account. This script copies
 
       /srv/websites/haushalt/data/haushalt.sqlite
 
@@ -15,15 +15,16 @@
     WAL (haushalt.sqlite-wal) are not included. Stop the app or checkpoint on
     the host if the backup must contain the very latest writes.
 
-    The host and key name are read from ~/.homelab/website.json:
+    The host and backup user are read from ~/.homelab/website.json:
 
     {
       "hostname": "homelab.example.com",
-      "backup-key-name": "website-backup"
+      "backup-user": "website-backup"
     }
 
-    The private key is expected at ~/.ssh/<backup-key-name>. The remote path
-    stays relative to /srv/websites because the key is restricted with rrsync.
+    The user is also the key name, so the private key is expected at
+    ~/.ssh/<backup-user>. The remote path stays relative to /srv/websites
+    because the key is restricted with rrsync.
 
     The backup account is read-only. Restoring is a separate host-operator
     procedure. Data files must be group-readable (for example 0640) so the ACL
@@ -54,7 +55,6 @@ Set-StrictMode -Version Latest
 $Root = Split-Path -Parent $PSScriptRoot
 $Service = 'haushalt'
 $DatabaseFile = 'haushalt.sqlite'
-$SshUser = 'website-backup'
 if (-not $BackupDirectory) { $BackupDirectory = Join-Path $Root '.backup' }
 $BackupDirectory = [System.IO.Path]::GetFullPath($BackupDirectory)
 
@@ -88,8 +88,8 @@ no config file at '$ConfigPath'
 Create it with mode 600, for example:
 
 {
-  "hostname": "v22017022792944432.nicesrv.de",
-  "backup-key-name": "website-backup"
+  "hostname": "homelab.example.com",
+  "backup-user": "website-backup"
 }
 "@
 }
@@ -106,22 +106,18 @@ $hostname = [string](Get-Optional $config 'hostname')
 if (-not $hostname) {
     throw "config.hostname is missing in '$resolvedConfig'"
 }
-$backupKeyName = [string](Get-Optional $config 'backup-key-name')
-if (-not $backupKeyName) {
-    throw "config.backup-key-name is missing in '$resolvedConfig'"
+$backupUser = [string](Get-Optional $config 'backup-user')
+if (-not $backupUser) {
+    throw "config.backup-user is missing in '$resolvedConfig'"
 }
 
-$keyPath = if ([System.IO.Path]::IsPathRooted($backupKeyName)) {
-    $backupKeyName
-} else {
-    Join-Path (Join-Path $HOME '.ssh') $backupKeyName
-}
+$keyPath = Join-Path (Join-Path $HOME '.ssh') $backupUser
 if (-not (Test-Path -LiteralPath $keyPath -PathType Leaf)) {
     throw "no ssh key at '$keyPath'"
 }
 $keyPath = (Resolve-Path -LiteralPath $keyPath).Path -replace '\\', '/'
 $rsyncSsh = 'ssh -i "{0}" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15' -f $keyPath
-$remote = "{0}@{1}:{2}/data/{3}" -f $SshUser, $hostname, $Service, $DatabaseFile
+$remote = "{0}@{1}:{2}/data/{3}" -f $backupUser, $hostname, $Service, $DatabaseFile
 
 New-Item -ItemType Directory -Path $BackupDirectory -Force | Out-Null
 $timestamp = Get-Date -Format 'yy-MM-ddTHH-mm-ss'
@@ -138,7 +134,7 @@ try {
     Write-Host "copying $remote"
     & rsync -az -e $rsyncSsh $remote $targetArg
     if ($LASTEXITCODE -ne 0) {
-        throw "rsync database ($Service) failed (exit $LASTEXITCODE); check that the data directory is readable by $SshUser"
+        throw "rsync database ($Service) failed (exit $LASTEXITCODE); check that the data directory is readable by $backupUser"
     }
     Restrict-FileToOwner $targetDatabase
 

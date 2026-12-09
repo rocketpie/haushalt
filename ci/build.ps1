@@ -10,6 +10,10 @@
       .build/haushalt.tar.zst.sha256
       .build/revision.txt
 
+    The application version comes from ci/version.txt. Each successful build
+    uses the version currently in that file and then increments its patch part,
+    so the file always points at the next build.
+
     The image is also loaded into the local Docker daemon so the deploy stream
     can verify that the labels match the website contract.
 
@@ -73,7 +77,16 @@ if ($git) {
     }
 }
 
-Write-Host "building $Image from $Root (revision $revision)"
+$versionFilePath = Join-Path $Root 'ci/version.txt'
+if (-not (Test-Path -LiteralPath $versionFilePath -PathType Leaf)) {
+    throw "version file not found: $versionFilePath"
+}
+$version = ([System.IO.File]::ReadAllText($versionFilePath)).Trim()
+if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
+    throw "invalid version '$version' in $versionFilePath (expected MAJOR.MINOR.PATCH)"
+}
+
+Write-Host "building $Image $version from $Root (revision $revision)"
 $buildArgs = @(
     'buildx', 'build',
     '--platform', $Platform,
@@ -123,7 +136,17 @@ $leaf = Split-Path -Leaf $archive
     (New-Object System.Text.UTF8Encoding($false))
 )
 
+$versionParts = $version.Split('.')
+$versionParts[2] = [string](([int]$versionParts[2]) + 1)
+$nextVersion = $versionParts -join '.'
+[System.IO.File]::WriteAllText(
+    $versionFilePath,
+    "$nextVersion`n",
+    (New-Object System.Text.UTF8Encoding($false))
+)
+
 $sizeMiB = [Math]::Round((Get-Item -LiteralPath $archive).Length / 1MB, 1)
 Write-Host "archive: $archive ($sizeMiB MiB)"
 Write-Host "checksum: $checksum"
 Write-Host "revision: $revision"
+Write-Host "version: $version (next build: $nextVersion)"

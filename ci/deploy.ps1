@@ -21,14 +21,15 @@
     retry of an already tested revision. With -EnvironmentOnly the script
     updates only website.json/environment.env and reuses the recorded image.
 
-.PARAMETER Remote
-    SSH destination for the website-publish account.
+    Hostname and deploy user come from ~/.homelab/website.json; the user is
+    also the key name, so the key is read from ~/.ssh/<deploy-user>.
 
 .PARAMETER Platform
     Build platform for the image archive.
 
-.PARAMETER KeyPath
-    Private key for the website-publish account.
+.PARAMETER HomelabConfigPath
+    Local homelab config. Default: ~/.homelab/website.json
+    Provides hostname and deploy-user.
 
 .PARAMETER ManifestPath
     Website manifest. Default: website.json next to the repository root.
@@ -53,9 +54,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Remote = 'website-publish@v22017022792944432.nicesrv.de',
     [string]$Platform = 'linux/amd64',
-    [string]$KeyPath = "$HOME/.ssh/website-publish",
+    [string]$HomelabConfigPath = "$HOME/.homelab/website.json",
     [string]$ManifestPath = '',
     [string]$ConfigPath = "$HOME/.haushalt/config.json",
     [string]$HealthUrl = 'https://haushalt.co3d.eu/healthz',
@@ -87,9 +87,6 @@ foreach ($tool in $requiredTools) {
     if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
         throw "$tool not found on PATH"
     }
-}
-if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
-    throw "no ssh key at '$KeyPath'"
 }
 if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
     throw "no website manifest at '$ManifestPath'"
@@ -142,6 +139,42 @@ function Restrict-FileToOwner([string]$Path) {
         }
     }
 }
+
+if (-not (Test-Path -LiteralPath $HomelabConfigPath -PathType Leaf)) {
+    throw @"
+no homelab config at '$HomelabConfigPath'
+Create it with mode 600, for example:
+
+{
+  "hostname": "homelab.example.com",
+  "deploy-user": "website-publish"
+}
+"@
+}
+
+$resolvedHomelabConfig = (Resolve-Path -LiteralPath $HomelabConfigPath).Path
+try {
+    $homelabConfigText = [System.IO.File]::ReadAllText($resolvedHomelabConfig, [System.Text.Encoding]::UTF8)
+    $homelabConfig = $homelabConfigText | ConvertFrom-Json
+} catch {
+    throw "cannot parse '$resolvedHomelabConfig' as JSON: $($_.Exception.Message)"
+}
+
+$hostname = [string](Get-Optional $homelabConfig 'hostname')
+if (-not $hostname) {
+    throw "config.hostname is missing in '$resolvedHomelabConfig'"
+}
+$deployUser = [string](Get-Optional $homelabConfig 'deploy-user')
+if (-not $deployUser) {
+    throw "config.deploy-user is missing in '$resolvedHomelabConfig'"
+}
+
+$KeyPath = Join-Path (Join-Path $HOME '.ssh') $deployUser
+if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) {
+    throw "no ssh key at '$KeyPath'"
+}
+$KeyPath = (Resolve-Path -LiteralPath $KeyPath).Path
+$Remote = "$deployUser@$hostname"
 
 $resolvedManifest = (Resolve-Path -LiteralPath $ManifestPath).Path
 try {

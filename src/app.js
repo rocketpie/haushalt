@@ -470,6 +470,7 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       renderSettings({
         auth: req.auth,
         baseUrl: publicBaseUrl(req, config),
+        version: config.version,
       }),
     );
   });

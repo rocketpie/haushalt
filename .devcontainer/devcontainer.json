@@ -2,6 +2,9 @@
     "build": {
         "dockerfile": "Dockerfile"
     },
+    "features": {
+        "ghcr.io/devcontainers/features/powershell:2": {}
+    },
     "runArgs": ["-p", "4291:4291"],
     "mounts": [
         {

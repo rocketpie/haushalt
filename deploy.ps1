@@ -10,12 +10,13 @@
 
       ./deploy.ps1 -EnvironmentOnly
       ./deploy.ps1 -SkipHealthCheck
+
+    Hostname and deploy user are read from ~/.homelab/website.json.
 #>
 [CmdletBinding()]
 param(
-    [string]$Remote = 'website-publish@v22017022792944432.nicesrv.de',
     [string]$Platform = 'linux/amd64',
-    [string]$KeyPath = "$HOME/.ssh/website-publish",
+    [string]$HomelabConfigPath = "$HOME/.homelab/website.json",
     [string]$ManifestPath = '',
     [string]$ConfigPath = "$HOME/.haushalt/config.json",
     [string]$HealthUrl = 'https://haushalt.co3d.eu/healthz',

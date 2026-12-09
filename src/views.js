@@ -280,7 +280,7 @@ function siteHost(value) {
   }
 }
 
-function renderSettings({ auth, baseUrl = '' }) {
+function renderSettings({ auth, baseUrl = '', version = 'dev' }) {
   const host = siteHost(baseUrl);
   const content = `
     <main class="container narrow app-main settings-main">
@@ -379,6 +379,7 @@ function renderSettings({ auth, baseUrl = '' }) {
 
       <footer class="app-footer settings-footer">
         <span>${icons.lock} Eure Daten liegen in einer SQLite-Datei.</span>
+        <span>Version ${escapeHtml(version)}</span>
         ${host ? `<a href="${escapeHtml(baseUrl)}">${escapeHtml(host)}</a>` : ''}
       </footer>
     </main>`;

@@ -13,6 +13,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src
 COPY public ./public
 COPY docs ./docs
+COPY ci/version.txt ./ci/version.txt
 COPY README.md LICENSE ./
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint
 RUN chmod 0755 /usr/local/bin/docker-entrypoint \

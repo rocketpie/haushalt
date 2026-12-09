@@ -1,8 +1,17 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.resolve(__dirname, '..');
+
+function readAppVersion() {
+  try {
+    return fs.readFileSync(path.join(ROOT, 'ci', 'version.txt'), 'utf8').trim() || 'dev';
+  } catch {
+    return 'dev';
+  }
+}
 
 function envString(env, name, fallback = '') {
   const value = env[name];
@@ -73,6 +82,7 @@ function buildConfig(env = process.env) {
     root: ROOT,
     env: nodeEnv,
     isProduction,
+    version: readAppVersion(),
     deployRevision: envString(env, 'DEPLOY_REVISION', ''),
     port: envInt(env, 'PORT', 3000),
     dataDir,
