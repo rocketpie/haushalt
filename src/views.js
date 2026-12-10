@@ -4,7 +4,7 @@ const { formatGermanDate } = require('./util');
 
 // Bump this whenever static assets change. The versioned URL bypasses an old
 // service-worker cache even before the new worker has taken over.
-const ASSET_VERSION = '2026-12-10-4';
+const ASSET_VERSION = '2026-12-10-5';
 
 function assetUrl(src) {
   const separator = src.includes('?') ? '&' : '?';

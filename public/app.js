@@ -362,7 +362,8 @@
       }
       event.preventDefault();
       const stepHeight = 20;
-      const indexDelta = Math.round(dy / stepHeight);
+      // Dragging up increases quantity (matching ArrowUp)
+      const indexDelta = Math.round(-dy / stepHeight);
       const startIndex = Math.max(0, QTY_STEPS.indexOf(startQty));
       const nextIndex = Math.max(0, Math.min(QTY_STEPS.length - 1, startIndex + indexDelta));
       activeQty = QTY_STEPS[nextIndex];
