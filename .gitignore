@@ -9,4 +9,4 @@ config.json
 coverage/
 .build/
 .backup/
-ci/test.sqlite
+ci/test.sqlite*

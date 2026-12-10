@@ -11,5 +11,5 @@ config.json
 test
 .build
 .backup
-ci/test.sqlite
+ci/test.sqlite*
 .devcontainer

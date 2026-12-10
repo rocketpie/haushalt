@@ -1547,6 +1547,7 @@ input[type="checkbox"] {
 .favorite-btn svg {
   width: 18px;
   height: 18px;
+  display: block;
 }
 
 .favorite-btn:hover {
@@ -1560,7 +1561,7 @@ input[type="checkbox"] {
   opacity: 1;
 }
 
-.favorite-btn.is-active svg {
+.favorite-btn.is-active .star-shape {
   fill: currentColor;
 }
 

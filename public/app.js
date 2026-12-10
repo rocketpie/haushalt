@@ -4,7 +4,7 @@
   const $ = (selector) => document.querySelector(selector);
   const TRASH_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 7h16M9 7V4h6v3M6.5 7l.8 13h9.4l.8-13M10 11v5M14 11v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   const DRAG_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M8 7h.01M8 12h.01M8 17h.01M16 7h.01M16 12h.01M16 17h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>`;
-  const STAR_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="m12 4 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.6-4.8 2.6.9-5.4L4.2 9.7l5.4-.8L12 4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
+  const STAR_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path class="star-shape" d="m14.5 3.5 1.35 2.75 3.03.44-2.19 2.13.52 3.02-2.71-1.43-2.71 1.43.52-3.02-2.19-2.13 3.03-.44L14.5 3.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M3.5 20.5 9 15M6 12.5 8.5 10M11.5 18 13 16.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 
   const state = {
     shopping: null,
@@ -279,7 +279,8 @@
 
       if (!delimiter) {
         const favorited = favorites.has(nameKey(entry.name));
-        const star = el('button', `favorite-btn${favorited ? ' is-active' : ''}`, STAR_ICON);
+        const star = el('button', `favorite-btn${favorited ? ' is-active' : ''}`);
+        star.innerHTML = STAR_ICON;
         star.type = 'button';
         star.title = favorited ? 'Favorit entfernen' : 'Als Favorit markieren';
         star.setAttribute('aria-label', star.title);
