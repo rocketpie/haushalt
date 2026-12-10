@@ -153,7 +153,7 @@ test('a new database contains exactly the seeded admin', async () => {
   assert.equal(users.length, 1);
   assert.equal(users[0].email, 'admin@example.com');
   assert.equal(users[0].is_admin, true);
-  assert.equal(store.getMeta('schema_version'), '4');
+  assert.equal(store.getMeta('schema_version'), '5');
 });
 
 test('magic link authorizes the browser token and logs the admin in', async () => {
@@ -295,13 +295,15 @@ test('shopping entries stay in the list until the purchase is completed', async 
   assert.equal(added.response.status, 201);
   assert.equal(added.data.entry.name, 'Hafer milch');
   assert.equal(added.data.entry.type, 'item');
+  assert.equal(added.data.entry.quantity, 1);
 
   const duplicate = await api.request('/api/shopping', {
     method: 'POST',
-    body: { name: 'hafer MILCH' },
+    body: { name: 'hafer MILCH', quantity: 5 },
   });
   assert.equal(duplicate.response.status, 200);
   assert.equal(duplicate.data.created, false);
+  assert.equal(duplicate.data.entry.quantity, 1);
 
   const checked = await api.request(`/api/shopping/${added.data.entry.id}`, {
     method: 'PATCH',
@@ -339,6 +341,7 @@ test('shopping entries stay in the list until the purchase is completed', async 
   const purchases = await api.request('/api/purchases');
   assert.equal(purchases.data.purchases.length, 1);
   assert.equal(purchases.data.purchases[0].items[0].name, 'Hafer milch');
+  assert.equal(purchases.data.purchases[0].items[0].quantity, 1);
 
   const edited = await api.request(`/api/purchases/${completed.data.purchase.id}`, {
     method: 'PATCH',
@@ -347,6 +350,179 @@ test('shopping entries stay in the list until the purchase is completed', async 
   assert.equal(edited.response.status, 200);
   assert.equal(edited.data.purchase.market, 'Edeka');
   assert.equal(edited.data.purchase.total_price_cents, 3999);
+});
+
+test('quantities are validated on add, patch and offline sync', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'admin@example.com');
+
+  for (const body of [
+    { name: 'Reis', quantity: '2x' },
+    { name: 'Reis', quantity: true },
+    { name: 'Reis', quantity: 100 },
+    { name: 'Reis', quantity: 0 },
+  ]) {
+    const invalid = await api.request('/api/shopping', { method: 'POST', body });
+    assert.equal(invalid.response.status, 400);
+  }
+
+  const added = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Reis', quantity: 3 },
+  });
+  assert.equal(added.response.status, 201);
+  assert.equal(added.data.entry.quantity, 3);
+  const id = added.data.entry.id;
+
+  const duplicate = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'reis', quantity: 9 },
+  });
+  assert.equal(duplicate.response.status, 200);
+  assert.equal(duplicate.data.created, false);
+  assert.equal(duplicate.data.entry.quantity, 3);
+
+  const patched = await api.request(`/api/shopping/${id}`, {
+    method: 'PATCH',
+    body: { quantity: 5 },
+  });
+  assert.equal(patched.response.status, 200);
+  assert.equal(patched.data.entry.quantity, 5);
+  assert.ok(Number.isInteger(patched.data.version));
+
+  const invalidPatch = await api.request(`/api/shopping/${id}`, {
+    method: 'PATCH',
+    body: { quantity: 'viele' },
+  });
+  assert.equal(invalidPatch.response.status, 400);
+
+  const current = await api.request('/api/shopping');
+  const synced = await api.request('/api/shopping/sync', {
+    method: 'POST',
+    body: {
+      base_version: current.data.version,
+      operations: [{ op: 'set_quantity', id, quantity: '7' }],
+    },
+  });
+  assert.equal(synced.response.status, 200);
+  assert.equal(synced.data.entries.find((entry) => entry.id === id).quantity, 7);
+
+  const invalidSync = await api.request('/api/shopping/sync', {
+    method: 'POST',
+    body: {
+      base_version: synced.data.version,
+      operations: [{ op: 'set_quantity', id, quantity: '7x' }],
+    },
+  });
+  assert.equal(invalidSync.response.status, 400);
+
+  const section = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Vorrat' },
+  });
+  const sectionId = section.data.entry.id;
+  const delimiter = await api.request(`/api/shopping/${sectionId}`, {
+    method: 'PATCH',
+    body: { type: 'delimiter', quantity: 9 },
+  });
+  assert.equal(delimiter.response.status, 200);
+  assert.equal(delimiter.data.entry.type, 'delimiter');
+  assert.equal(delimiter.data.entry.quantity, 1);
+
+  const ignored = await api.request(`/api/shopping/${sectionId}`, {
+    method: 'PATCH',
+    body: { quantity: 9 },
+  });
+  assert.equal(ignored.response.status, 200);
+  assert.equal(ignored.data.entry.quantity, 1);
+
+  const asItem = await api.request(`/api/shopping/${sectionId}`, {
+    method: 'PATCH',
+    body: { type: 'item', quantity: 4 },
+  });
+  assert.equal(asItem.response.status, 200);
+  assert.equal(asItem.data.entry.type, 'item');
+  assert.equal(asItem.data.entry.quantity, 4);
+});
+
+test('completed quantities are stored in purchase history and stats', async () => {
+  const { client, loginAs, store } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'admin@example.com');
+
+  const added = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Nudeln', quantity: 5 },
+  });
+  const id = added.data.entry.id;
+  await api.request(`/api/shopping/${id}`, { method: 'PATCH', body: { checked: true } });
+
+  const completed = await api.request('/api/shopping/complete', {
+    method: 'POST',
+    body: { purchased_on: '2026-12-08', market: 'Rewe', total_price_cents: null },
+  });
+  assert.equal(completed.response.status, 200);
+
+  const purchases = await api.request('/api/purchases');
+  assert.equal(purchases.data.purchases[0].items[0].name, 'Nudeln');
+  assert.equal(purchases.data.purchases[0].items[0].quantity, 5);
+
+  const stats = store.shoppingPurchaseStats(10, { today: '2026-12-10' });
+  const noodles = stats.find((row) => row.name === 'Nudeln');
+  assert.ok(noodles);
+  assert.equal(noodles.purchase_count, 1);
+  assert.equal(noodles.total_quantity, 5);
+  assert.equal(noodles.last_quantity, 5);
+  assert.equal(noodles.first_purchased_on, '2026-12-08');
+  assert.equal(noodles.last_purchased_on, '2026-12-08');
+});
+
+test('purchase stats and due candidates derive the interval from the first purchase', async () => {
+  const { store } = await makeSetup();
+
+  for (const [purchasedOn, quantity] of [
+    ['2026-11-01', 2],
+    ['2026-11-10', 1],
+    ['2026-11-19', 2],
+  ]) {
+    const { entry } = store.addShoppingEntry({
+      name: 'Milch',
+      quantity,
+      email: 'admin@example.com',
+    });
+    store.updateShoppingEntry({
+      id: entry.id,
+      checked: true,
+      email: 'admin@example.com',
+    });
+    store.completeShopping({
+      purchasedOn,
+      market: 'Rewe',
+      totalPriceCents: null,
+      email: 'admin@example.com',
+    });
+  }
+
+  const stats = store.shoppingPurchaseStats(10, { today: '2026-12-10' });
+  const milk = stats.find((row) => row.name === 'Milch');
+  assert.ok(milk);
+  assert.equal(milk.purchase_count, 3);
+  assert.equal(milk.total_quantity, 5);
+  assert.equal(milk.last_quantity, 2);
+  assert.equal(milk.first_purchased_on, '2026-11-01');
+  assert.equal(milk.last_purchased_on, '2026-11-19');
+  assert.equal(milk.days_since_last, 21);
+
+  const due = store.shoppingDueCandidates('2026-12-10', 12);
+  const candidate = due.find((row) => row.name === 'Milch');
+  assert.ok(candidate);
+  // Today (2026-12-10) minus the first purchase (2026-11-01) is 39 days.
+  // Three purchases leave two intervals: 39 / 2 = 19.5, rounded to 20.
+  assert.equal(candidate.averageIntervalDays, 20);
+  assert.equal(candidate.daysSinceLast, 21);
+  assert.equal(candidate.totalQuantity, 5);
+  assert.equal(candidate.lastQuantity, 2);
 });
 
 test('a new database requires ADMIN_EMAIL but can still be created afterwards', () => {

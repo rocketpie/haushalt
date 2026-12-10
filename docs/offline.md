@@ -2,9 +2,10 @@
 
 ## Goal
 
-Tick items and add new ones in a supermarket without reception. Everything else
-(delete, rename, reorder, completion) stays online-only, because those actions
-are rare during a shop and their conflict handling would complicate the client.
+Tick items, change quantities and add new ones in a supermarket without
+reception. Everything else (delete, rename, reorder, completion) stays
+online-only, because those actions are rare during a shop and their conflict
+handling would complicate the client.
 
 ## What the client keeps
 
@@ -21,13 +22,17 @@ Queue shape:
 ```json
 [
   { "op": "check", "id": 42, "checked": true },
-  { "op": "add", "client_id": "3f2c…", "name": "Milch", "checked": false }
+  { "op": "set_quantity", "id": 42, "quantity": 5 },
+  { "op": "add", "client_id": "3f2c…", "name": "Milch", "quantity": 2, "checked": false }
 ]
 ```
 
 A locally added item is rendered immediately. Ticking it updates the `checked`
 flag of its queued add instead of creating a separate check operation, because
-it has no server id yet.
+it has no server id yet. Changing its quantity likewise updates the add's
+`quantity` field. Existing items use a `set_quantity` operation; repeated
+changes to the same item replace the older queued quantity instead of growing
+the queue.
 
 ## Sync protocol
 
@@ -50,7 +55,8 @@ it has no server id yet.
 
 Add operations are idempotent through `list_entries.client_id`: a retry after a
 lost response finds the existing row instead of creating a duplicate. A name
-that already exists as an open item is not inserted twice.
+that already exists as an open item is not inserted twice and its quantity is
+left unchanged.
 
 ## When syncing happens
 
@@ -71,7 +77,8 @@ per-user data out of the shared service-worker cache.
 ## Deliberate limits
 
 - No mutation queue for delete, rename or reorder. Those controls require a
-  working connection.
+  working connection. Quantity changes are the exception, because they are
+  quick corrections during a shop.
 - No automatic merge of divergent revisions. The server list wins.
 - No IndexedDB. The queue and one cached list are small enough for
   `localStorage`.

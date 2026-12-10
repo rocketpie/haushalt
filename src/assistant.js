@@ -150,6 +150,10 @@ function cleanName(value, max) {
   return truncate(normalizeName(value), max);
 }
 
+function purchaseCount(row) {
+  return row.purchase_count ?? row.count ?? 0;
+}
+
 function chatCompletionsUrl(baseUrl) {
   const base = String(baseUrl || '').replace(/\/+$/, '');
   if (!base) return '';
@@ -159,7 +163,8 @@ function chatCompletionsUrl(baseUrl) {
 }
 
 function buildContext(store, config, now = new Date(), email = null) {
-  const stats = store.shoppingPurchaseStats(HISTORY_LIMIT);
+  const today = localDate(config.timezone, now);
+  const stats = store.shoppingPurchaseStats(HISTORY_LIMIT, { today });
   const entries =
     typeof store.listShoppingEntries === 'function'
       ? store.listShoppingEntries()
@@ -182,7 +187,7 @@ function buildContext(store, config, now = new Date(), email = null) {
   }
 
   return {
-    today: localDate(config.timezone, now),
+    today,
     timezone: config.timezone,
     userName,
     reminderTime: formatTimeString(reminderHour, reminderMinute),
@@ -204,10 +209,12 @@ function formatContext(context) {
   if (context.openTodos.length) {
     lines.push(`Offene To-dos: ${context.openTodos.join('; ')}`);
   }
-  lines.push('', 'Kaufverlauf (Name | Anzahl | zuletzt gekauft):');
+  lines.push('', 'Kaufverlauf (Name | Käufe | Menge gesamt | zuletzt gekauft | letzte Menge):');
   if (!context.stats.length) lines.push('(noch kein Kaufverlauf)');
   for (const row of context.stats) {
-    lines.push(`${truncate(row.name, 120)} | ${row.count} | ${row.last_purchased_on || '-'}`);
+    lines.push(
+      `${truncate(row.name, 120)} | ${purchaseCount(row)} | ${row.total_quantity ?? 0} | ${row.last_purchased_on || '-'} | ${row.last_quantity ?? 1}`,
+    );
   }
   return lines.join('\n');
 }
@@ -345,7 +352,7 @@ function normalizePlan(raw, context) {
     shopping.push({
       name: stat ? stat.name : name,
       source: stat ? 'history' : 'new',
-      count: stat ? stat.count : 0,
+      count: stat ? purchaseCount(stat) : 0,
       last_purchased_on: stat ? stat.last_purchased_on : null,
       reason: truncate(entry?.reason, 160) || null,
     });
@@ -455,16 +462,16 @@ function mockPlan({ text, context }) {
           shopping.push({
             name: row.name,
             source: 'history',
-            reason: `${row.count}× gekauft`,
+            reason: `${purchaseCount(row)}× gekauft`,
           });
         }
         if (shopping.length >= 8) break;
       }
     } else if (usual) {
-      const recurring = context.stats.filter((row) => row.count >= 2);
+      const recurring = context.stats.filter((row) => purchaseCount(row) >= 2);
       const rows = recurring.length ? recurring : context.stats.slice(0, 5);
       for (const row of rows.slice(0, 8)) {
-        shopping.push({ name: row.name, source: 'history', reason: `${row.count}× gekauft` });
+        shopping.push({ name: row.name, source: 'history', reason: `${purchaseCount(row)}× gekauft` });
       }
     } else {
       for (const name of extractItems(text)) {
@@ -472,7 +479,7 @@ function mockPlan({ text, context }) {
         shopping.push({
           name: stat ? stat.name : name,
           source: stat ? 'history' : 'new',
-          reason: stat ? `${stat.count}× gekauft` : 'neu',
+          reason: stat ? `${purchaseCount(stat)}× gekauft` : 'neu',
         });
       }
     }

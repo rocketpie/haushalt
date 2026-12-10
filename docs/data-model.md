@@ -16,7 +16,27 @@ Names are normalised on write: trimmed and internal whitespace collapsed.
 Comparison is case-insensitive, while the displayed form keeps the typed
 capitalisation. Autocomplete from `purchase_items` is the main defence against
 spelling variants (`Milch`, `milch`, `Milch `) splitting a series, which would
-degrade the average-interval prediction.
+degrade the quantity and interval statistics.
+
+## Quantities
+
+`list_entries.quantity` and `purchase_items.quantity` are integers with a
+database default of 1 and a `CHECK (quantity >= 1)` guard. The HTTP API accepts
+1–99; the client's scroll selector only offers 1–19 and then steps of five up to
+50, because picking large counts by dragging is not useful.
+
+- A quantity belongs to one list row. Adding the same open name again is treated
+  as a duplicate and does not change the existing quantity, so an accidental
+  double tap cannot silently double the amount.
+- `set_quantity` is a separate offline operation; a locally added item instead
+  updates the `quantity` field of its queued add.
+- Completion copies the row quantity into `purchase_items`, so history keeps the
+  amount that was actually bought. Quantity changes before completion do not
+  create extra history rows.
+- Statistics aggregate over rows: `purchase_count` counts purchases,
+  `total_quantity` sums the bought amounts, and `last_quantity` is the amount in
+  the most recent purchase. The average interval is derived from the first
+  purchase date and the number of purchase intervals, not stored.
 
 Prices are integer cents. `purchase_items.price_cents` stays nullable for now,
 because the completion form only records a total.
@@ -37,8 +57,8 @@ page is the place to remove stale favourites.
 
 `meta.list_revision` is a monotonically increasing counter for the live list. It
 is bumped in the same transaction as every real list write (add, check, rename,
-delete, reorder, assistant apply, restore and completion). Read-only requests do
-not bump it.
+quantity change, delete, reorder, assistant apply, restore and completion).
+Read-only requests do not bump it.
 
 An offline client sends its last seen revision as `base_version` with a batch of
 changes. If the server's revision has moved on, the whole batch is rejected with

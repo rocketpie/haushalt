@@ -79,7 +79,7 @@ test('a version 3 database migrates to the current schema without data loss', as
         ['ok'],
       );
 
-      assert.equal(store.getMeta('schema_version'), '4');
+      assert.equal(store.getMeta('schema_version'), '5');
       assert.ok(store.getListRevision() >= 1);
 
       const tables = new Set(

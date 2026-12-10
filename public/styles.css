@@ -1483,6 +1483,9 @@ input[type="checkbox"] {
   cursor: grab;
   color: var(--muted);
   opacity: 0.62;
+  width: 26px;
+  min-width: 26px;
+  padding: 0;
 }
 
 .drag-handle svg {
@@ -1496,6 +1499,45 @@ input[type="checkbox"] {
   color: var(--ink);
   opacity: 1;
 }
+
+.qty-pill {
+  min-width: 42px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+  flex: none;
+}
+.qty-pill.is-one { color: var(--muted); background: transparent; }
+.qty-pill.is-qty-dragging,
+.qty-pill:focus-visible {
+  outline: 2px solid rgba(47,107,79,0.25);
+  border-color: var(--accent);
+}
+.item-edit-name {
+  flex: 1 1 120px;
+  min-width: 0;
+  height: 36px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  font: inherit;
+}
+.edit-toggle.is-active { color: var(--accent); background: var(--accent-soft); }
+.edit-toggle:hover { background: var(--surface-2); color: var(--ink); }
+.edit-toggle.is-active:hover { color: var(--accent); background: var(--accent-soft); }
+
+.item.is-editing { background: rgba(47,107,79,0.04); border-radius: 10px; }
 
 .item.is-dragging {
   background: var(--accent-soft);

@@ -13,6 +13,7 @@ const {
   nameKey,
   normalizeEmail,
   normalizeName,
+  normalizeQuantity,
   nowIso,
   parseTimeString,
   randomToken,
@@ -58,6 +59,7 @@ function diffShoppingStates(before, after) {
   const sectionsRemoved = [];
   const checked = [];
   const unchecked = [];
+  const quantityChanged = [];
 
   for (const entry of after) {
     if (!beforeByKey.has(entryDiffKey(entry))) {
@@ -77,6 +79,11 @@ function diffShoppingStates(before, after) {
     if (!previous) continue;
     if (previous.checked_at === null && entry.checked_at !== null) checked.push(entry.name);
     if (previous.checked_at !== null && entry.checked_at === null) unchecked.push(entry.name);
+    const beforeQty = Number(previous.quantity) || 1;
+    const afterQty = Number(entry.quantity) || 1;
+    if (beforeQty !== afterQty) {
+      quantityChanged.push(`${entry.name} ${beforeQty}× → ${afterQty}×`);
+    }
   }
 
   const commonKeys = new Set(
@@ -99,6 +106,7 @@ function diffShoppingStates(before, after) {
   if (sectionsRemoved.length) summary.push(`Abschnitt − ${sectionsRemoved.join(', ')}`);
   if (checked.length) summary.push(`abgehakt: ${checked.join(', ')}`);
   if (unchecked.length) summary.push(`wieder offen: ${unchecked.join(', ')}`);
+  if (quantityChanged.length) summary.push(`Menge: ${quantityChanged.join(', ')}`);
   if (reordered) summary.push('Sortierung angepasst');
 
   return {
@@ -108,6 +116,7 @@ function diffShoppingStates(before, after) {
     sectionsRemoved,
     checked,
     unchecked,
+    quantityChanged,
     reordered,
     summary: summary.join('; ') || 'Keine sichtbaren Änderungen',
   };
@@ -121,6 +130,7 @@ function hasVisibleDiff(diff) {
     diff.sectionsRemoved.length > 0 ||
     diff.checked.length > 0 ||
     diff.unchecked.length > 0 ||
+    diff.quantityChanged.length > 0 ||
     diff.reordered
   );
 }
@@ -878,9 +888,12 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     }
     const operations = req.body.operations.slice(0, 200).map((operation) => {
       if (operation?.op === 'add') {
+        const quantity = normalizeQuantity(operation.quantity, { min: 1, max: 99, fallback: 1 });
+        if (quantity === null) return null;
         return {
           op: 'add',
           name: truncate(normalizeName(operation.name), 200),
+          quantity,
           checked: operation.checked === true,
           client_id:
             typeof operation.client_id === 'string' ? operation.client_id.slice(0, 100) : null,
@@ -891,6 +904,15 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
           op: 'check',
           id: Number(operation.id),
           checked: operation.checked === true,
+        };
+      }
+      if (operation?.op === 'set_quantity') {
+        const quantity = normalizeQuantity(operation.quantity, { min: 1, max: 99, fallback: null });
+        if (quantity === null) return null;
+        return {
+          op: 'set_quantity',
+          id: Number(operation.id),
+          quantity,
         };
       }
       return null;
@@ -922,8 +944,15 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
   app.post('/api/shopping', requireApiAuth, (req, res) => {
     const name = truncate(normalizeName(req.body?.name), 200);
     if (!name) return res.status(400).json({ error: 'Bitte gib einen Artikel ein.' });
+    const quantity = normalizeQuantity(req.body?.quantity, { min: 1, max: 99, fallback: 1 });
+    if (quantity === null) return res.status(400).json({ error: 'Ungültige Menge.' });
 
-    const { entry, created } = store.addShoppingEntry({ name, email: req.auth.email });
+    const { entry, created, error } = store.addShoppingEntry({
+      name,
+      quantity,
+      email: req.auth.email,
+    });
+    if (error === 'invalid_quantity') return res.status(400).json({ error: 'Ungültige Menge.' });
     res.status(created ? 201 : 200).json({ entry, created });
   });
 
@@ -951,6 +980,11 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       }
       patch.checked = req.body.checked;
     }
+    if (req.body?.quantity !== undefined) {
+      const quantity = normalizeQuantity(req.body.quantity, { min: 1, max: 99, fallback: null });
+      if (quantity === null) return res.status(400).json({ error: 'Ungültige Menge.' });
+      patch.quantity = quantity;
+    }
     if (Object.keys(patch).length === 0) {
       return res.status(400).json({ error: 'Keine Änderungen angegeben.' });
     }
@@ -961,7 +995,7 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       email: req.auth.email,
     });
     if (!result) return res.status(404).json({ error: 'Artikel nicht gefunden.' });
-    res.json({ entry: result.entry });
+    res.json({ entry: result.entry, version: store.getListRevision() });
   });
 
   app.delete('/api/shopping/:id', requireApiAuth, (req, res) => {

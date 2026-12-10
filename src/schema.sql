@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS list_entries (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   type       TEXT NOT NULL DEFAULT 'item' CHECK (type IN ('item', 'delimiter')),
   name       TEXT NOT NULL,
+  quantity   INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
   position   REAL NOT NULL,
   checked_at TEXT,
   client_id  TEXT
@@ -79,6 +80,7 @@ CREATE TABLE IF NOT EXISTS purchase_items (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   purchase_id INTEGER NOT NULL REFERENCES purchases (id) ON DELETE CASCADE,
   name        TEXT NOT NULL,
+  quantity    INTEGER NOT NULL DEFAULT 1 CHECK (quantity >= 1),
   price_cents INTEGER
 );
 CREATE INDEX IF NOT EXISTS purchase_items_purchase_idx ON purchase_items (purchase_id);

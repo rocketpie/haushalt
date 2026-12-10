@@ -10,11 +10,20 @@ const {
   normalizeName,
   nameKey,
   localDate,
+  normalizeQuantity,
 } = require('./util');
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 const SNAPSHOT_LIMIT = 50;
+const DAY_MS = 86_400_000;
 const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
+
+function daysBetweenDateStrings(fromDate, toDate) {
+  const from = Date.parse(`${fromDate}T00:00:00Z`);
+  const to = Date.parse(`${toDate}T00:00:00Z`);
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return null;
+  return Math.round((to - from) / DAY_MS);
+}
 
 class Store {
   constructor({ dbPath, adminEmail, logger = console }) {
@@ -61,11 +70,19 @@ class Store {
     this.#ensureColumn('users', 'name', 'TEXT');
     this.#ensureColumn('todos', 'position', 'REAL NOT NULL DEFAULT 0');
     this.#ensureColumn('list_entries', 'client_id', 'TEXT');
+    this.#ensureColumn('list_entries', 'quantity', 'INTEGER NOT NULL DEFAULT 1');
+    this.#ensureColumn('purchase_items', 'quantity', 'INTEGER NOT NULL DEFAULT 1');
     // Partial index: existing rows have no client id, but a value must be
     // unique once set so an offline add retry maps to the same row.
     this.db.exec(
       `CREATE UNIQUE INDEX IF NOT EXISTS list_entries_client_id_idx
        ON list_entries (client_id) WHERE client_id IS NOT NULL`,
+    );
+    this.db.exec(
+      `UPDATE list_entries SET quantity = 1 WHERE quantity IS NULL OR quantity < 1`,
+    );
+    this.db.exec(
+      `UPDATE purchase_items SET quantity = 1 WHERE quantity IS NULL OR quantity < 1`,
     );
 
     this.#positionExistingTodos();
@@ -550,23 +567,29 @@ class Store {
 
   // ---------------------------------------------------------------- shopping
 
+  #normalizeShoppingQuantity(value, fallback = 1) {
+    return normalizeQuantity(value, { min: 1, max: 99, fallback });
+  }
+
   #listShoppingEntriesUnlocked() {
     return this.db
       .prepare(
-        `SELECT id, type, name, position, checked_at, client_id
+        `SELECT id, type, name, quantity, position, checked_at, client_id
          FROM list_entries
          ORDER BY position ASC, id ASC`,
       )
-      .all();
+      .all()
+      .map((entry) => ({ ...entry, quantity: this.#normalizeShoppingQuantity(entry.quantity, 1) || 1 }));
   }
 
-  #insertShoppingEntryUnlocked(name, position, clientId = null) {
+  #insertShoppingEntryUnlocked(name, position, clientId = null, quantity = 1) {
+    const qty = this.#normalizeShoppingQuantity(quantity, 1) || 1;
     const result = this.db
       .prepare(
-        `INSERT INTO list_entries (type, name, position, client_id)
-         VALUES ('item', ?, ?, ?)`,
+        `INSERT INTO list_entries (type, name, quantity, position, client_id)
+         VALUES ('item', ?, ?, ?, ?)`,
       )
-      .run(name, position, clientId || null);
+      .run(name, qty, position, clientId || null);
     return Number(result.lastInsertRowid);
   }
 
@@ -635,14 +658,14 @@ class Store {
   }
 
   getShoppingEntry(id) {
-    return (
-      this.db
-        .prepare(
-          `SELECT id, type, name, position, checked_at, client_id
-           FROM list_entries WHERE id = ?`,
-        )
-        .get(id) || null
-    );
+    const entry = this.db
+      .prepare(
+        `SELECT id, type, name, quantity, position, checked_at, client_id
+         FROM list_entries WHERE id = ?`,
+      )
+      .get(id);
+    if (!entry) return null;
+    return { ...entry, quantity: this.#normalizeShoppingQuantity(entry.quantity, 1) || 1 };
   }
 
   // ------------------------------------------------------------- favourites
@@ -680,28 +703,37 @@ class Store {
     return this.listFavorites(email);
   }
 
-  addShoppingEntry({ name, email, source = 'user' }) {
+  addShoppingEntry({ name, quantity, email, source = 'user' }) {
     const cleaned = normalizeName(name);
     if (!cleaned) return { entry: null, created: false };
+    const qty = this.#normalizeShoppingQuantity(quantity, 1);
+    if (qty === null) return { entry: null, created: false, error: 'invalid_quantity' };
 
     // A checked entry still occupies its place in the list. Only an open entry
     // counts as a duplicate, matching the old "two open rows would be noise"
     // rule while keeping a second purchase of the same name possible.
+    // Dedupe is intentionally ignore-only: adding the same open name again does
+    // not increase quantity.
     const existing = this.db
       .prepare(
-        `SELECT id, type, name, position, checked_at
+        `SELECT id, type, name, quantity, position, checked_at, client_id
          FROM list_entries
          WHERE type = 'item' AND checked_at IS NULL AND name = ? COLLATE NOCASE
          LIMIT 1`,
       )
       .get(cleaned);
-    if (existing) return { entry: existing, created: false };
+    if (existing) {
+      return {
+        entry: { ...existing, quantity: this.#normalizeShoppingQuantity(existing.quantity, 1) || 1 },
+        created: false,
+      };
+    }
 
     return this.#writeShopping(email, source, () => {
       const { max } = this.db
         .prepare('SELECT COALESCE(MAX(position), -1) AS max FROM list_entries')
         .get();
-      const id = this.#insertShoppingEntryUnlocked(cleaned, Number(max) + 1);
+      const id = this.#insertShoppingEntryUnlocked(cleaned, Number(max) + 1, null, qty);
       return { entry: this.getShoppingEntry(id), created: true };
     });
   }
@@ -719,12 +751,15 @@ class Store {
 
     const cleaned = [];
     const seen = new Set();
-    for (const value of names) {
-      const name = normalizeName(value);
+    for (const value of names || []) {
+      const raw = typeof value === 'string' ? { name: value } : value || {};
+      const name = normalizeName(raw.name);
       const key = nameKey(name);
       if (!name || seen.has(key) || open.has(key)) continue;
+      const quantity = this.#normalizeShoppingQuantity(raw.quantity, 1);
+      if (quantity === null) continue;
       seen.add(key);
-      cleaned.push(name);
+      cleaned.push({ name, quantity });
     }
     if (cleaned.length === 0) return [];
 
@@ -734,8 +769,8 @@ class Store {
         .get();
       let position = Number(max) + 1;
       const entries = [];
-      for (const name of cleaned) {
-        const id = this.#insertShoppingEntryUnlocked(name, position);
+      for (const item of cleaned) {
+        const id = this.#insertShoppingEntryUnlocked(item.name, position, null, item.quantity);
         position += 1;
         entries.push(this.getShoppingEntry(id));
       }
@@ -774,6 +809,7 @@ class Store {
          LIMIT 1`,
       );
       const setCheckedAt = this.db.prepare('UPDATE list_entries SET checked_at = ? WHERE id = ?');
+      const setQuantity = this.db.prepare('UPDATE list_entries SET quantity = ? WHERE id = ?');
       const mapping = [];
 
       for (const operation of operations) {
@@ -792,6 +828,8 @@ class Store {
 
           const name = normalizeName(operation.name);
           if (!name) continue;
+          const quantity = this.#normalizeShoppingQuantity(operation.quantity, 1);
+          if (quantity === null) continue;
 
           const duplicate = findOpenByName.get(name);
           if (duplicate) {
@@ -802,7 +840,7 @@ class Store {
           const { max } = this.db
             .prepare('SELECT COALESCE(MAX(position), -1) AS max FROM list_entries')
             .get();
-          const id = this.#insertShoppingEntryUnlocked(name, Number(max) + 1, clientId);
+          const id = this.#insertShoppingEntryUnlocked(name, Number(max) + 1, clientId, quantity);
           if (operation.checked === true) setCheckedAt.run(nowIso(), id);
           if (clientId) mapping.push({ client_id: clientId, id });
           continue;
@@ -815,6 +853,17 @@ class Store {
           if (!entry || entry.type !== 'item') continue;
           const nextCheckedAt = operation.checked ? entry.checked_at || nowIso() : null;
           if ((entry.checked_at || null) !== nextCheckedAt) setCheckedAt.run(nextCheckedAt, id);
+          continue;
+        }
+
+        if (operation?.op === 'set_quantity') {
+          const id = Number(operation.id);
+          if (!Number.isInteger(id) || id < 1) continue;
+          const entry = this.getShoppingEntry(id);
+          if (!entry || entry.type !== 'item') continue;
+          const quantity = this.#normalizeShoppingQuantity(operation.quantity, null);
+          if (quantity === null || quantity === entry.quantity) continue;
+          setQuantity.run(quantity, id);
         }
       }
 
@@ -827,7 +876,7 @@ class Store {
     });
   }
 
-  updateShoppingEntry({ id, name, checked, type, email, source = 'user' }) {
+  updateShoppingEntry({ id, name, checked, type, quantity, email, source = 'user' }) {
     return this.#tx(() => {
       const entry = this.getShoppingEntry(id);
       if (!entry) return null;
@@ -855,6 +904,18 @@ class Store {
       }
       if (nextType === 'delimiter' && entry.checked_at !== null) {
         fields.push('checked_at = NULL');
+      }
+      if (nextType === 'delimiter' && entry.quantity !== 1) {
+        fields.push('quantity = 1');
+      }
+
+      if (quantity !== undefined && nextType !== 'delimiter') {
+        const normalized = this.#normalizeShoppingQuantity(quantity, null);
+        if (normalized === null) return null;
+        if (normalized !== entry.quantity) {
+          fields.push('quantity = ?');
+          values.push(normalized);
+        }
       }
 
       if (checked !== undefined) {
@@ -927,11 +988,17 @@ class Store {
           if (existing) {
             items.push(existing);
           } else if (normalizeName(itemName)) {
-            items.push({ id: null, type: 'item', name: normalizeName(itemName), checked_at: null });
+            items.push({
+              id: null,
+              type: 'item',
+              name: normalizeName(itemName),
+              quantity: 1,
+              checked_at: null,
+            });
           }
         }
         if (items.length === 0) return;
-        ordered.push({ id: null, type: 'delimiter', name, checked_at: null });
+        ordered.push({ id: null, type: 'delimiter', name, quantity: 1, checked_at: null });
         ordered.push(...items);
       };
 
@@ -941,17 +1008,24 @@ class Store {
 
       const leftovers = [...pending.values()].flat();
       if (leftovers.length > 0) {
-        ordered.push({ id: null, type: 'delimiter', name: 'Sonstiges', checked_at: null });
+        ordered.push({ id: null, type: 'delimiter', name: 'Sonstiges', quantity: 1, checked_at: null });
         ordered.push(...leftovers);
       }
 
       this.db.prepare('DELETE FROM list_entries').run();
       const insert = this.db.prepare(
-        `INSERT INTO list_entries (id, type, name, position, checked_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO list_entries (id, type, name, quantity, position, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       );
       ordered.forEach((entry, index) => {
-        insert.run(entry.id ?? null, entry.type, entry.name, index, entry.checked_at ?? null);
+        insert.run(
+          entry.id ?? null,
+          entry.type,
+          entry.name,
+          this.#normalizeShoppingQuantity(entry.quantity, 1) || 1,
+          index,
+          entry.checked_at ?? null,
+        );
       });
       return this.#listShoppingEntriesUnlocked();
     });
@@ -961,7 +1035,7 @@ class Store {
     return this.#tx(() => {
       const checked = this.db
         .prepare(
-          `SELECT id, name FROM list_entries
+          `SELECT id, name, quantity FROM list_entries
            WHERE type = 'item' AND checked_at IS NOT NULL
            ORDER BY position ASC, id ASC`,
         )
@@ -979,12 +1053,12 @@ class Store {
       const purchaseId = Number(purchase.lastInsertRowid);
 
       const insertItem = this.db.prepare(
-        `INSERT INTO purchase_items (purchase_id, name, price_cents)
-         VALUES (?, ?, NULL)`,
+        `INSERT INTO purchase_items (purchase_id, name, quantity, price_cents)
+         VALUES (?, ?, ?, NULL)`,
       );
       const remove = this.db.prepare('DELETE FROM list_entries WHERE id = ?');
       for (const entry of checked) {
-        insertItem.run(purchaseId, entry.name);
+        insertItem.run(purchaseId, entry.name, this.#normalizeShoppingQuantity(entry.quantity, 1) || 1);
         remove.run(entry.id);
       }
 
@@ -999,11 +1073,12 @@ class Store {
   #listPurchaseItems() {
     return this.db
       .prepare(
-        `SELECT id, purchase_id, name, price_cents
+        `SELECT id, purchase_id, name, quantity, price_cents
          FROM purchase_items
          ORDER BY id ASC`,
       )
-      .all();
+      .all()
+      .map((item) => ({ ...item, quantity: this.#normalizeShoppingQuantity(item.quantity, 1) || 1 }));
   }
 
   listPurchases() {
@@ -1075,71 +1150,101 @@ class Store {
       .map((row) => row.name);
   }
 
-  shoppingPurchaseStats(limit = 200) {
+  shoppingPurchaseStats(limit = 200, { today = localDate('UTC') } = {}) {
     return this.db
       .prepare(
-        `SELECT pi.name,
-                COUNT(*) AS count,
-                MAX(p.purchased_on) AS last_purchased_on
-         FROM purchase_items pi
-         JOIN purchases p ON p.id = pi.purchase_id
-         GROUP BY pi.name COLLATE NOCASE
-         ORDER BY count DESC, last_purchased_on DESC, pi.name ASC
+        `SELECT
+           stats.name,
+           stats.purchase_count,
+           stats.total_quantity,
+           stats.first_purchased_on,
+           stats.last_purchased_on,
+           stats.last_quantity,
+           CASE
+             WHEN stats.days_since_first > 0
+               THEN ROUND(CAST(stats.total_quantity AS REAL) / stats.days_since_first, 4)
+             ELSE NULL
+           END AS avg_quantity_per_day,
+           stats.days_since_last
+         FROM (
+           SELECT
+             pi.name AS name,
+             COUNT(*) AS purchase_count,
+             SUM(COALESCE(pi.quantity, 1)) AS total_quantity,
+             MIN(p.purchased_on) AS first_purchased_on,
+             MAX(p.purchased_on) AS last_purchased_on,
+             CAST(julianday(?) - julianday(MIN(p.purchased_on)) AS INTEGER) AS days_since_first,
+             CAST(julianday(?) - julianday(MAX(p.purchased_on)) AS INTEGER) AS days_since_last,
+             COALESCE((
+               SELECT COALESCE(pi2.quantity, 1)
+               FROM purchase_items pi2
+               JOIN purchases p2 ON p2.id = pi2.purchase_id
+               WHERE pi2.name = pi.name COLLATE NOCASE
+               ORDER BY p2.purchased_on DESC, p2.id DESC, pi2.id DESC
+               LIMIT 1
+             ), 1) AS last_quantity
+           FROM purchase_items pi
+           JOIN purchases p ON p.id = pi.purchase_id
+           GROUP BY pi.name COLLATE NOCASE
+         ) AS stats
+         ORDER BY stats.purchase_count DESC, stats.last_purchased_on DESC, stats.name ASC
          LIMIT ?`,
       )
-      .all(limit);
+      .all(today, today, limit);
+  }
+
+  queryShoppingHistory({ limit = 20, topM = 20, today = localDate('UTC') } = {}) {
+    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 20;
+    const m = Number.isInteger(topM) && topM > 0 ? Math.min(topM, 100) : 20;
+    const list = this.db
+      .prepare(
+        `SELECT pi.name, p.purchased_on, COALESCE(pi.quantity, 1) AS quantity
+         FROM purchase_items pi
+         JOIN purchases p ON p.id = pi.purchase_id
+         ORDER BY p.purchased_on DESC, p.id DESC, pi.id DESC
+         LIMIT ?`,
+      )
+      .all(n);
+    const stats = this.shoppingPurchaseStats(m, { today }).map((row) => ({
+      name: row.name,
+      purchase_count: row.purchase_count,
+      total_quantity: row.total_quantity,
+      first_purchased_on: row.first_purchased_on,
+      last_purchased_on: row.last_purchased_on,
+      avg_quantity_per_day: row.avg_quantity_per_day,
+    }));
+    return { stats, list };
   }
 
   shoppingDueCandidates(today, limit = 12) {
-    const rows = this.db
-      .prepare(
-        `SELECT pi.name, p.purchased_on
-         FROM purchase_items pi
-         JOIN purchases p ON p.id = pi.purchase_id
-         WHERE p.purchased_on <= ?
-         ORDER BY pi.name COLLATE NOCASE ASC, p.purchased_on ASC`,
-      )
-      .all(today);
-
-    const series = new Map();
-    for (const row of rows) {
-      const key = nameKey(row.name);
-      if (!series.has(key)) series.set(key, { name: row.name, days: [] });
-      const dates = series.get(key).days;
-      if (dates.at(-1) !== row.purchased_on) dates.push(row.purchased_on);
-    }
-
-    const due = [];
-    for (const entry of series.values()) {
-      if (entry.days.length < 3) continue;
-
-      const first = Date.parse(`${entry.days[0]}T00:00:00Z`);
-      const last = Date.parse(`${entry.days.at(-1)}T00:00:00Z`);
-      const todayStamp = Date.parse(`${today}T00:00:00Z`);
-      if (!Number.isFinite(first) || !Number.isFinite(last) || !Number.isFinite(todayStamp)) {
-        continue;
-      }
-
-      const intervals = entry.days.length - 1;
-      const averageIntervalDays = Math.round((last - first) / 86_400_000 / intervals);
-      const daysSinceLast = Math.round((todayStamp - last) / 86_400_000);
-      if (averageIntervalDays <= 0 || daysSinceLast < averageIntervalDays) continue;
-
-      due.push({
-        name: entry.name,
-        count: entry.days.length,
-        averageIntervalDays,
-        daysSinceLast,
-        lastPurchasedOn: entry.days.at(-1),
-      });
-    }
-
-    due.sort((left, right) => {
-      const leftOverdueDays = left.daysSinceLast - left.averageIntervalDays;
-      const rightOverdueDays = right.daysSinceLast - right.averageIntervalDays;
-      return rightOverdueDays - leftOverdueDays;
-    });
-    return due.slice(0, limit);
+    // Simple metric-based candidates (no prediction engine): provide facts for
+    // the assistant/UI and prefer items that were bought repeatedly and not
+    // recently. The assistant decides what is "due".
+    return this.shoppingPurchaseStats(limit * 4, { today })
+      .filter((row) => row.purchase_count >= 2)
+      .map((row) => {
+        const daysSinceFirst = daysBetweenDateStrings(row.first_purchased_on, today);
+        const averageIntervalDays =
+          row.purchase_count > 1 && daysSinceFirst !== null
+            ? Math.round(daysSinceFirst / (row.purchase_count - 1))
+            : null;
+        return {
+          name: row.name,
+          count: row.purchase_count,
+          totalQuantity: row.total_quantity,
+          averageIntervalDays,
+          daysSinceLast: row.days_since_last,
+          lastPurchasedOn: row.last_purchased_on,
+          lastQuantity: row.last_quantity,
+          avgQuantityPerDay: row.avg_quantity_per_day,
+        };
+      })
+      .sort((left, right) => {
+        const leftScore = (left.daysSinceLast || 0) - (left.averageIntervalDays || 0);
+        const rightScore = (right.daysSinceLast || 0) - (right.averageIntervalDays || 0);
+        return rightScore - leftScore || right.count - left.count;
+      })
+      .slice(0, limit);
   }
 
   listShoppingSnapshots() {
@@ -1171,14 +1276,15 @@ class Store {
       this.#snapshotShopping(email, 'user');
       this.db.prepare('DELETE FROM list_entries').run();
       const insert = this.db.prepare(
-        `INSERT INTO list_entries (id, type, name, position, checked_at)
-         VALUES (?, ?, ?, ?, ?)`,
+        `INSERT INTO list_entries (id, type, name, quantity, position, checked_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       );
       snapshot.state.forEach((entry, index) => {
         insert.run(
           entry.id ?? null,
           entry.type === 'delimiter' ? 'delimiter' : 'item',
           normalizeName(entry.name) || entry.name,
+          this.#normalizeShoppingQuantity(entry.quantity, 1) || 1,
           Number.isFinite(entry.position) ? entry.position : index,
           entry.checked_at ?? null,
         );

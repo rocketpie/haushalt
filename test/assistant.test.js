@@ -57,7 +57,15 @@ test('parsePlan accepts fenced JSON and surrounding text', () => {
 test('normalizePlan drops active items, duplicates and invalid dates', () => {
   const config = testConfig();
   const store = fakeStore({
-    stats: [{ name: 'Hafermilch', count: 4, last_purchased_on: '2026-12-01' }],
+    stats: [
+      {
+        name: 'Hafermilch',
+        purchase_count: 4,
+        total_quantity: 4,
+        last_quantity: 1,
+        last_purchased_on: '2026-12-01',
+      },
+    ],
     active: [{ name: 'Brot', purchased_at: null }],
     todos: [{ title: 'Müll rausbringen', completed_at: null }],
   });
@@ -107,6 +115,22 @@ test('assistant context always contains the user name and reminder time', () => 
   assert.match(text, /Eigene Erinnerungszeit: 07:30/);
 });
 
+test('assistant history stats use the household local date', () => {
+  const config = testConfig();
+  let receivedToday = null;
+  const store = {
+    ...fakeStore(),
+    shoppingPurchaseStats: (_limit, options) => {
+      receivedToday = options?.today ?? null;
+      return [];
+    },
+  };
+  const context = buildContext(store, config, new Date('2026-12-06T23:30:00Z'));
+
+  assert.equal(context.today, '2026-12-07');
+  assert.equal(receivedToday, '2026-12-07');
+});
+
 test('market sections keep known products grouped and collect the rest', () => {
   const sections = normalizeSections(
     mockSections(['Milch', 'Apfel', 'Spülmittel', 'Unbekanntes']),
@@ -127,10 +151,34 @@ test('the mock selects breakfast-like items from the purchase history', () => {
   const config = testConfig();
   const store = fakeStore({
     stats: [
-      { name: 'Hafermilch', count: 14, last_purchased_on: '2026-11-28' },
-      { name: 'Spülmittel', count: 9, last_purchased_on: '2026-11-30' },
-      { name: 'Brot', count: 11, last_purchased_on: '2026-12-01' },
-      { name: 'Eier', count: 9, last_purchased_on: '2026-11-24' },
+      {
+        name: 'Hafermilch',
+        purchase_count: 14,
+        total_quantity: 14,
+        last_quantity: 1,
+        last_purchased_on: '2026-11-28',
+      },
+      {
+        name: 'Spülmittel',
+        purchase_count: 9,
+        total_quantity: 9,
+        last_quantity: 1,
+        last_purchased_on: '2026-11-30',
+      },
+      {
+        name: 'Brot',
+        purchase_count: 11,
+        total_quantity: 11,
+        last_quantity: 1,
+        last_purchased_on: '2026-12-01',
+      },
+      {
+        name: 'Eier',
+        purchase_count: 9,
+        total_quantity: 9,
+        last_quantity: 1,
+        last_purchased_on: '2026-11-24',
+      },
     ],
   });
   const context = buildContext(store, config, new Date('2026-12-06T10:00:00Z'));
@@ -140,6 +188,7 @@ test('the mock selects breakfast-like items from the purchase history', () => {
     plan.shopping.map((item) => item.name),
     ['Hafermilch', 'Brot', 'Eier'],
   );
+  assert.equal(plan.shopping[0].reason, '14× gekauft');
   assert.ok(!plan.shopping.some((item) => item.name === 'Spülmittel'));
 });
 
@@ -168,7 +217,15 @@ test('the OpenAI adapter retries without response_format and parses the plan', a
     ASSISTANT_MODEL: 'cheap-model',
   });
   const store = fakeStore({
-    stats: [{ name: 'Hafermilch', count: 6, last_purchased_on: '2026-12-01' }],
+    stats: [
+      {
+        name: 'Hafermilch',
+        purchase_count: 6,
+        total_quantity: 6,
+        last_quantity: 1,
+        last_purchased_on: '2026-12-01',
+      },
+    ],
   });
 
   const calls = [];

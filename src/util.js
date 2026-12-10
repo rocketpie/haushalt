@@ -129,6 +129,21 @@ function truncate(value, max) {
   return text.length > max ? text.slice(0, max) : text;
 }
 
+function normalizeQuantity(value, { min = 1, max = 99, fallback = 1 } = {}) {
+  if (value === undefined || value === null) return fallback;
+
+  let number = null;
+  if (typeof value === 'number') {
+    number = value;
+  } else if (typeof value === 'string' && /^\s*\d+\s*$/.test(value)) {
+    number = Number(value);
+  }
+
+  if (number === null || !Number.isInteger(number)) return null;
+  if (number < min || number > max) return null;
+  return number;
+}
+
 module.exports = {
   nowIso,
   addMinutes,
@@ -148,4 +163,5 @@ module.exports = {
   formatGermanDate,
   formatGermanDateTime,
   truncate,
+  normalizeQuantity,
 };

@@ -63,6 +63,59 @@
     return `c-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
 
+  function normalizeQty(value) {
+    const n = Number(value);
+    if (!Number.isInteger(n) || n < 1) return 1;
+    return Math.min(99, n);
+  }
+
+  const QTY_STEPS = (() => {
+    const steps = [];
+    for (let i = 1; i <= 19; i += 1) steps.push(i);
+    for (let i = 20; i <= 50; i += 5) steps.push(i);
+    return steps;
+  })();
+
+  function nearestQtyStep(value) {
+    const n = normalizeQty(value);
+    let best = QTY_STEPS[0];
+    let bestDist = Math.abs(n - best);
+    for (const step of QTY_STEPS) {
+      const dist = Math.abs(n - step);
+      if (dist < bestDist) {
+        best = step;
+        bestDist = dist;
+      }
+    }
+    return best;
+  }
+
+  function parseShoppingInput(raw) {
+    const text = String(raw || '').trim().replace(/\s+/g, ' ');
+    const patterns = [
+      /^(\d{1,2})\s*[x×]\s+(.+)$/i,
+      /^(.+?)\s+[x×]\s*(\d{1,2})$/i,
+    ];
+    for (const pattern of patterns) {
+      const match = text.match(pattern);
+      if (!match) continue;
+      const qtyFirst = pattern === patterns[0];
+      const quantity = normalizeQty(qtyFirst ? match[1] : match[2]);
+      const name = String(qtyFirst ? match[2] : match[1]).trim();
+      if (name) return { name, quantity };
+    }
+    return { name: text, quantity: 1 };
+  }
+
+  function entryDomId(entry) {
+    return entry?.pending ? `local:${entry.client_id}` : String(entry?.id);
+  }
+
+  function findShoppingEntry(entryId) {
+    const entries = state.shopping?.entries || [];
+    return entries.find((entry) => entryDomId(entry) === String(entryId)) || null;
+  }
+
   const hasShopping = Boolean($('#einkauf'));
   const hasTodos = Boolean($('#todos'));
 
@@ -167,7 +220,7 @@
       const handle = event.target.closest('.drag-handle');
       if (!handle) return;
       const row = handle.closest('.item');
-      if (!row || row.parentElement !== container) return;
+      if (!row || row.parentElement !== container || row.dataset.editing === '1') return;
 
       event.preventDefault();
       const startOrder = [...container.querySelectorAll('.item')].map((node) => node.dataset.id);
@@ -231,6 +284,120 @@
     return { modal, close };
   }
 
+  let editingShoppingId = null;
+
+  function focusShoppingEditor() {
+    const input = $('#shopping-active')?.querySelector('.item.is-editing .item-edit-name');
+    if (!input) return;
+    input.focus();
+    input.select();
+  }
+
+  function setQuantityLocal(entry, quantity) {
+    const q = normalizeQty(quantity);
+    if (normalizeQty(entry.quantity) === q) return false;
+    entry.quantity = q;
+
+    if (entry.pending) {
+      const queue = readQueue();
+      const op = queue.find((candidate) => candidate.op === 'add' && candidate.client_id === entry.client_id);
+      if (op) op.quantity = q;
+      saveQueue(queue);
+      saveShoppingCache();
+      if (navigator.onLine) syncShopping();
+      return true;
+    }
+
+    const queue = readQueue().filter(
+      (candidate) => !(candidate.op === 'set_quantity' && Number(candidate.id) === Number(entry.id)),
+    );
+    queue.push({ op: 'set_quantity', id: entry.id, quantity: q });
+    saveQueue(queue);
+    saveShoppingCache();
+    if (navigator.onLine) syncShopping();
+    return true;
+  }
+
+  function attachQtyGesture(button, entry) {
+    let pointerId = null;
+    let startY = 0;
+    let startQty = 1;
+    let activeQty = 1;
+    let timer = null;
+    let dragging = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      timer = null;
+      dragging = false;
+      pointerId = null;
+      button.classList.remove('is-qty-dragging');
+    };
+
+    const startDrag = (event) => {
+      dragging = true;
+      startQty = nearestQtyStep(entry.quantity || 1);
+      activeQty = startQty;
+      button.classList.add('is-qty-dragging');
+      button.setPointerCapture?.(event.pointerId);
+    };
+
+    button.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      if (entry.type === 'delimiter') return;
+      pointerId = event.pointerId;
+      startY = event.clientY;
+      startQty = nearestQtyStep(entry.quantity || 1);
+      activeQty = startQty;
+      timer = setTimeout(() => startDrag(event), 180);
+    });
+
+    button.addEventListener('pointermove', (event) => {
+      if (event.pointerId !== pointerId) return;
+      const dy = event.clientY - startY;
+      if (!dragging) {
+        if (Math.abs(dy) < 10) return;
+        clearTimeout(timer);
+        startDrag(event);
+      }
+      event.preventDefault();
+      const stepHeight = 20;
+      const indexDelta = Math.round(dy / stepHeight);
+      const startIndex = Math.max(0, QTY_STEPS.indexOf(startQty));
+      const nextIndex = Math.max(0, Math.min(QTY_STEPS.length - 1, startIndex + indexDelta));
+      activeQty = QTY_STEPS[nextIndex];
+      button.textContent = `${activeQty}×`;
+    });
+
+    const finish = (event) => {
+      if (event.pointerId !== pointerId) return;
+      const wasDragging = dragging;
+      clearTimeout(timer);
+      cleanup();
+      if (wasDragging) {
+        if (activeQty !== normalizeQty(entry.quantity)) {
+          setQuantityLocal(entry, activeQty);
+          renderShopping();
+        } else {
+          button.textContent = `${normalizeQty(entry.quantity)}×`;
+        }
+      }
+    };
+
+    button.addEventListener('pointerup', finish);
+    button.addEventListener('pointercancel', finish);
+    button.addEventListener('lostpointercapture', cleanup);
+    button.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+      event.preventDefault();
+      const dir = event.key === 'ArrowUp' ? 1 : -1;
+      const current = nearestQtyStep(entry.quantity || 1);
+      const idx = Math.max(0, QTY_STEPS.indexOf(current));
+      const next = QTY_STEPS[Math.max(0, Math.min(QTY_STEPS.length - 1, idx + dir))];
+      if (setQuantityLocal(entry, next)) renderShopping();
+    });
+  }
+
   function renderShopping() {
     const data = state.shopping;
     const activeEl = $('#shopping-active');
@@ -256,8 +423,12 @@
         `item${delimiter ? ' item--delimiter' : ''}${checked ? ' item--done' : ''}`,
       );
       const pending = Boolean(entry.pending);
-      row.dataset.id = pending ? `local:${entry.client_id}` : String(entry.id);
-      if (!pending) row.append(dragHandle());
+      const domId = entryDomId(entry);
+      row.dataset.id = domId;
+      const editing = editingShoppingId === domId;
+      if (editing) row.classList.add('is-editing');
+      row.dataset.editing = editing ? '1' : '0';
+      if (!pending && !editing) row.append(dragHandle());
 
       if (!delimiter) {
         const label = el('label', 'check');
@@ -273,11 +444,93 @@
         });
         label.append(checkbox);
         row.append(label);
+
+        const qty = normalizeQty(entry.quantity);
+        const qtyBtn = el('button', `qty-pill${qty > 1 ? '' : ' is-one'}`, `${qty}×`);
+        qtyBtn.type = 'button';
+        qtyBtn.title = 'Menge ändern: halten und ziehen';
+        qtyBtn.setAttribute('aria-label', `Menge ${qty}. Halten und nach oben oder unten ziehen`);
+        attachQtyGesture(qtyBtn, entry);
+        row.append(qtyBtn);
       }
 
-      row.append(el('span', 'item-name', entry.name));
+      const nameEl = el('span', 'item-name', entry.name);
+      row.append(nameEl);
 
-      if (!delimiter) {
+      if (editing) {
+        const nameInput = document.createElement('input');
+        nameInput.type = 'text';
+        nameInput.className = 'item-edit-name';
+        nameInput.value = entry.name;
+        nameInput.maxLength = 200;
+        nameInput.setAttribute('aria-label', 'Name bearbeiten');
+        row.replaceChild(nameInput, nameEl);
+
+        let cancelled = false;
+        let savePromise = null;
+
+        const saveName = () => {
+          if (savePromise) return savePromise;
+          const nextName = nameInput.value.trim();
+          if (cancelled || !nextName || nextName === entry.name) {
+            nameInput.value = entry.name;
+            return Promise.resolve(false);
+          }
+          savePromise = api(`/api/shopping/${entry.id}`, {
+            method: 'PATCH',
+            body: { name: nextName },
+          })
+            .then((result) => {
+              entry.name = result.entry?.name || nextName;
+              if (state.shopping && Number.isInteger(result.version)) {
+                state.shopping.version = result.version;
+              }
+              saveShoppingCache();
+              if (editingShoppingId === domId) {
+                const currentInput = $('#shopping-active')?.querySelector(
+                  '.item.is-editing .item-edit-name',
+                );
+                if (currentInput) currentInput.value = entry.name;
+              } else {
+                renderShopping();
+              }
+              return true;
+            })
+            .catch((error) => {
+              if (findShoppingEntry(domId)) {
+                toast(error.message, 'error');
+                nameInput.value = entry.name;
+              }
+              return false;
+            })
+            .finally(() => {
+              savePromise = null;
+            });
+          return savePromise;
+        };
+
+        nameInput.addEventListener('blur', () => {
+          saveName();
+        });
+        nameInput.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter') {
+            event.preventDefault();
+            saveName().finally(() => {
+              if (editingShoppingId === domId) {
+                editingShoppingId = null;
+                renderShopping();
+              }
+            });
+          } else if (event.key === 'Escape') {
+            event.preventDefault();
+            cancelled = true;
+            editingShoppingId = null;
+            renderShopping();
+          }
+        });
+      }
+
+      if (!delimiter && !editing) {
         const favorited = favorites.has(nameKey(entry.name));
         const star = el('button', `favorite-btn${favorited ? ' is-active' : ''}`);
         star.innerHTML = STAR_ICON;
@@ -308,44 +561,57 @@
       }
 
       if (!pending) {
-        const toggle = el(
-          'button',
-          `item-toggle${delimiter ? ' is-active' : ''}`,
-          '#',
-        );
-        toggle.type = 'button';
-        toggle.title = delimiter ? 'Als Artikel' : 'Als Abschnitt';
-        toggle.setAttribute(
-          'aria-label',
-          delimiter ? `„${entry.name}“ als Artikel` : `„${entry.name}“ als Abschnitt`,
-        );
-        toggle.addEventListener('click', async () => {
-          toggle.disabled = true;
-          try {
-            await api(`/api/shopping/${entry.id}`, {
-              method: 'PATCH',
-              body: { type: delimiter ? 'item' : 'delimiter' },
-            });
-            await loadShopping();
-          } catch (error) {
-            toggle.disabled = false;
-            toast(error.message, 'error');
-          }
-        });
-        row.append(toggle);
-
-        row.append(
-          deleteButton(`„${entry.name}“ löschen`, async () => {
-            if (!window.confirm(`„${entry.name}“ löschen?`)) return;
+        if (editing) {
+          const toggle = el('button', `item-toggle${delimiter ? ' is-active' : ''}`, '#');
+          toggle.type = 'button';
+          toggle.title = delimiter ? 'Als Artikel' : 'Als Abschnitt';
+          toggle.setAttribute(
+            'aria-label',
+            delimiter ? `„${entry.name}“ als Artikel` : `„${entry.name}“ als Abschnitt`,
+          );
+          toggle.addEventListener('click', async () => {
+            toggle.disabled = true;
             try {
-              await api(`/api/shopping/${entry.id}`, { method: 'DELETE' });
+              await api(`/api/shopping/${entry.id}`, {
+                method: 'PATCH',
+                body: { type: delimiter ? 'item' : 'delimiter' },
+              });
+              editingShoppingId = null;
               await loadShopping();
-              toast('Eintrag gelöscht.', 'success');
             } catch (error) {
+              toggle.disabled = false;
               toast(error.message, 'error');
             }
-          }),
-        );
+          });
+          row.append(toggle);
+
+          row.append(
+            deleteButton(`„${entry.name}“ löschen`, async () => {
+              if (!window.confirm(`„${entry.name}“ löschen?`)) return;
+              try {
+                await api(`/api/shopping/${entry.id}`, { method: 'DELETE' });
+                editingShoppingId = null;
+                await loadShopping();
+                toast('Eintrag gelöscht.', 'success');
+              } catch (error) {
+                toast(error.message, 'error');
+              }
+            }),
+          );
+        }
+
+        const editBtn = el('button', `icon-btn edit-toggle${editing ? ' is-active' : ''}`);
+        editBtn.type = 'button';
+        editBtn.title = editing ? 'Bearbeiten beenden' : 'Bearbeiten';
+        editBtn.setAttribute('aria-label', editBtn.title);
+        editBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 20h4l10.2-10.2a1 1 0 0 0 0-1.4L15.6 5.8a1 1 0 0 0-1.4 0L4 16v4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m12.8 7.2 4 4" stroke="currentColor" stroke-width="1.8"/></svg>';
+        editBtn.addEventListener('click', () => {
+          const nextEditing = !editing;
+          editingShoppingId = nextEditing ? domId : null;
+          renderShopping();
+          if (nextEditing) focusShoppingEditor();
+        });
+        row.append(editBtn);
       }
 
       activeEl.append(row);
@@ -430,7 +696,7 @@
     }
   }
 
-  function addOfflineItem(name) {
+  function addOfflineItem(name, quantity = 1) {
     const data = state.shopping;
     if (!data) return false;
     if (!Array.isArray(data.entries)) data.entries = [];
@@ -449,13 +715,14 @@
       id: null,
       type: 'item',
       name,
+      quantity: normalizeQty(quantity),
       position: maxPosition + 1,
       checked_at: null,
       client_id: clientId,
       pending: true,
     });
     const queue = readQueue();
-    queue.push({ op: 'add', client_id: clientId, name, checked: false });
+    queue.push({ op: 'add', client_id: clientId, name, quantity: normalizeQty(quantity), checked: false });
     saveQueue(queue);
     saveShoppingCache();
     renderShopping();
@@ -522,7 +789,7 @@
   }
 
   async function refreshShopping() {
-    if (readQueue().length > 0) {
+    if (readQueue().length > 0 && navigator.onLine) {
       const synced = await syncShopping();
       if (synced) return;
     }
@@ -1031,8 +1298,10 @@
   }
 
   async function addDirect() {
-    const text = composerText?.value.trim() || '';
-    if (!text) return;
+    const raw = composerText?.value.trim() || '';
+    if (!raw) return;
+    const { name, quantity } = composerKind === 'todos' ? { name: raw, quantity: 1 } : parseShoppingInput(raw);
+    if (!name) return;
 
     if (assistantProposal) {
       assistantProposal.hidden = true;
@@ -1042,20 +1311,20 @@
     setComposerBusy(true);
     try {
       if (composerKind === 'todos') {
-        await api('/api/todos', { method: 'POST', body: { title: text } });
+        await api('/api/todos', { method: 'POST', body: { title: name } });
         toast('To-do hinzugefügt.', 'success');
       } else {
         let queuedOffline = false;
         if (navigator.onLine) {
           try {
-            const result = await api('/api/shopping', { method: 'POST', body: { name: text } });
+            const result = await api('/api/shopping', { method: 'POST', body: { name, quantity } });
             toast(
               result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.',
               'success',
             );
           } catch (error) {
             if (error.status) throw error;
-            queuedOffline = addOfflineItem(text);
+            queuedOffline = addOfflineItem(name, quantity);
             toast(
               queuedOffline
                 ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
@@ -1064,7 +1333,7 @@
             );
           }
         } else {
-          queuedOffline = addOfflineItem(text);
+          queuedOffline = addOfflineItem(name, quantity);
           toast(
             queuedOffline
               ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'

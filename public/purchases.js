@@ -79,7 +79,8 @@
 
     const items = el('ul', 'purchase-items');
     for (const item of purchase.items) {
-      items.append(el('li', '', item.name));
+      const qty = Number(item.quantity) > 1 ? `${Number(item.quantity)}× ` : '';
+      items.append(el('li', '', `${qty}${item.name}`));
     }
     card.append(items);
 
