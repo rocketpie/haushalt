@@ -807,7 +807,11 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     }
 
     try {
-      const proposal = await assistantService.propose({ text, email: req.auth.email });
+      const proposal = await assistantService.propose({
+        text,
+        email: req.auth.email,
+        page: req.body?.path,
+      });
       // The changes page is the safety net now; the assistant writes directly
       // instead of making every proposal a confirmation dialog.
       const result = assistantService.apply({ plan: proposal, email: req.auth.email });

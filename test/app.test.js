@@ -476,6 +476,10 @@ test('completed quantities are stored in purchase history and stats', async () =
   assert.equal(noodles.last_quantity, 5);
   assert.equal(noodles.first_purchased_on, '2026-12-08');
   assert.equal(noodles.last_purchased_on, '2026-12-08');
+
+  const history = store.queryShoppingHistory({ today: '2026-12-10' });
+  assert.equal(history.list[0].name, 'Nudeln');
+  assert.equal(history.list[0].market, 'Rewe');
 });
 
 test('purchase stats and due candidates derive the interval from the first purchase', async () => {
@@ -786,7 +790,7 @@ test('changes are grouped by actor and can be restored transactionally', async (
 
   await api.request('/api/settings', {
     method: 'PATCH',
-    body: { name: 'Lars' },
+    body: { name: 'jens' },
   });
 
   const apple = await api.request('/api/shopping', {
@@ -806,7 +810,7 @@ test('changes are grouped by actor and can be restored transactionally', async (
   assert.equal(changes.response.status, 200);
   assert.equal(changes.data.changes.length, 1);
   const group = changes.data.changes[0];
-  assert.equal(group.actorName, 'Lars');
+  assert.equal(group.actorName, 'jens');
   assert.equal(group.source, 'user');
   assert.match(group.diff.summary, /Äpfel/);
   assert.match(group.diff.summary, /Bananen/);
@@ -852,13 +856,13 @@ test('settings store the display name for the assistant and changes page', async
 
   const saved = await api.request('/api/settings', {
     method: 'PATCH',
-    body: { name: '  Lars   Conrad  ' },
+    body: { name: '  jens   petersen  ' },
   });
   assert.equal(saved.response.status, 200);
-  assert.equal(saved.data.name, 'Lars Conrad');
+  assert.equal(saved.data.name, 'jens petersen');
 
   const loaded = await api.request('/api/settings');
-  assert.equal(loaded.data.name, 'Lars Conrad');
+  assert.equal(loaded.data.name, 'jens petersen');
 });
 
 test('preparing a purchase suggests due products and groups the list by market areas', async () => {
@@ -1383,7 +1387,7 @@ test('assistant applies breakfast suggestions from purchase history directly', a
   const { store, client, loginAs } = await makeSetup();
   const api = client();
   await loginAs(api, 'admin@example.com');
-  store.setUserName('admin@example.com', 'Lars');
+  store.setUserName('admin@example.com', 'jens');
 
   let day = 1;
   for (const [name, times] of [
@@ -1424,7 +1428,6 @@ test('assistant applies breakfast suggestions from purchase history directly', a
   assert.ok(names.includes('Brot'));
   assert.ok(names.includes('Eier'));
   assert.ok(!names.includes('Spülmittel'));
-  assert.equal(response.data.proposal.shopping[0].source, 'history');
 
   const active = store
     .listShoppingEntries()
@@ -1438,7 +1441,7 @@ test('assistant applies breakfast suggestions from purchase history directly', a
   const changes = await api.request('/api/changes');
   assert.equal(changes.data.changes.length, 1);
   assert.equal(changes.data.changes[0].source, 'ai');
-  assert.equal(changes.data.changes[0].actorName, 'Lars');
+  assert.equal(changes.data.changes[0].actorName, 'jens');
 });
 
 test('assistant endpoints require authorization', async () => {

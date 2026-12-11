@@ -1150,7 +1150,9 @@ class Store {
       .map((row) => row.name);
   }
 
-  shoppingPurchaseStats(limit = 200, { today = localDate('UTC') } = {}) {
+  shoppingPurchaseStats(limit = 200, { today = localDate('UTC'), name = '' } = {}) {
+    const filter = normalizeName(name);
+    const nameFilter = filter ? 'WHERE instr(lower(pi.name), lower(?)) > 0' : '';
     return this.db
       .prepare(
         `SELECT
@@ -1185,32 +1187,38 @@ class Store {
              ), 1) AS last_quantity
            FROM purchase_items pi
            JOIN purchases p ON p.id = pi.purchase_id
+           ${nameFilter}
            GROUP BY pi.name COLLATE NOCASE
          ) AS stats
          ORDER BY stats.purchase_count DESC, stats.last_purchased_on DESC, stats.name ASC
          LIMIT ?`,
       )
-      .all(today, today, limit);
+      .all(...(filter ? [today, today, filter, limit] : [today, today, limit]));
   }
 
-  queryShoppingHistory({ limit = 20, topM = 20, today = localDate('UTC') } = {}) {
-    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : 20;
-    const m = Number.isInteger(topM) && topM > 0 ? Math.min(topM, 100) : 20;
+  queryShoppingHistory({ limit = 20, topM = 20, today = localDate('UTC'), name = '' } = {}) {
+    const n = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 20;
+    const m = Number.isInteger(topM) && topM > 0 ? Math.min(topM, 500) : 20;
+    const filter = normalizeName(name);
+    const nameFilter = filter ? 'WHERE instr(lower(pi.name), lower(?)) > 0' : '';
     const list = this.db
       .prepare(
-        `SELECT pi.name, p.purchased_on, COALESCE(pi.quantity, 1) AS quantity
+        `SELECT pi.name, p.purchased_on, p.market, COALESCE(pi.quantity, 1) AS quantity
          FROM purchase_items pi
          JOIN purchases p ON p.id = pi.purchase_id
+         ${nameFilter}
          ORDER BY p.purchased_on DESC, p.id DESC, pi.id DESC
          LIMIT ?`,
       )
-      .all(n);
-    const stats = this.shoppingPurchaseStats(m, { today }).map((row) => ({
+      .all(...(filter ? [filter, n] : [n]));
+    const stats = this.shoppingPurchaseStats(m, { today, name: filter }).map((row) => ({
       name: row.name,
       purchase_count: row.purchase_count,
       total_quantity: row.total_quantity,
       first_purchased_on: row.first_purchased_on,
       last_purchased_on: row.last_purchased_on,
+      last_quantity: row.last_quantity,
+      days_since_last: row.days_since_last,
       avg_quantity_per_day: row.avg_quantity_per_day,
     }));
     return { stats, list };

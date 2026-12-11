@@ -6,15 +6,24 @@ const {
   localDate,
   nameKey,
   normalizeName,
+  normalizeQuantity,
   sha256,
   truncate,
 } = require('./util');
 
 const PROVIDERS = new Set(['mock', 'openai', 'none']);
 const MAX_SHOPPING = 12;
-const MAX_NEW_SHOPPING = 6;
+const MAX_NEW_SHOPPING = 15;
 const MAX_TODOS = 5;
 const HISTORY_LIMIT = 200;
+const TOOL_HISTORY_QUERY_LIMIT = 500;
+const TOOL_HISTORY_RESULT_LIMIT = 500;
+const TOOL_NAME_MAX = 100;
+
+const PAGE_LABELS = {
+  shopping: 'shopping list',
+  todos: 'to-dos',
+};
 
 // Deliberately broad: the real model does the semantic part, the mock only
 // needs to be a useful, deterministic demo of the same flow.
@@ -54,35 +63,38 @@ const BREAKFAST_HINTS = [
   'tomate',
 ];
 
-const SYSTEM_PROMPT = `Du bist der Assistent einer gemeinsamen Haushalts-App mit Einkaufsliste und To-dos.
-Der Nutzer schreibt meistens Deutsch. Antworte in der Sprache der Anfrage und NUR mit einem JSON-Objekt, ohne Text davor oder danach:
+const SYSTEM_PROMPT = `You are the assistant of a shared household app with a shopping list and to-dos.
+The user mostly writes German. Answer in the language of the request and respond ONLY with a JSON object, without text before or after:
 {
-  "reply": "kurze Antwort in der Sprache der Anfrage",
-  "shopping": [{"name": "Artikel", "source": "history" oder "new", "reason": "kurz"}],
-  "todos": [{"title": "To-do", "due_date": "YYYY-MM-DD" oder null}]
+  "reply": "short answer in the language of the request",
+  "shopping": [{"name": "item", "quantity": 1, "reason": "short"}],
+  "todos": [{"title": "to-do", "due_date": "YYYY-MM-DD" or null}]
 }
 
-Regeln:
-- "Üblich", "wie immer" oder "Frühstück" heißt: Wähle Artikel aus dem Kaufverlauf, die häufig und regelmäßig gekauft wurden und inhaltlich passen. Nutze Anzahl und letztes Kaufdatum als Beleg.
-- Erfinde keine Artikel. Neue Artikel nur, wenn der Nutzer sie nennt oder sie für den Wunsch offensichtlich nötig sind; setze dann source="new". Höchstens 3 neue Artikel.
-- Keine Artikel vorschlagen, die schon offen auf der Liste stehen.
-- Höchstens 12 Einkaufsartikel und 3 To-dos.
-- due_date nur setzen, wenn ein Datum erkennbar ist; sonst null. Das heutige Datum steht im Kontext.
-- Wenn der Wunsch unklar ist, frage in "reply" nach und liefere leere Listen.`;
+Rules:
+- do not invent items or purchases. Only add items when the user names them or they are obviously necessary for the request.
+- to see the users purchase history, call the query_shopping_history tool. Use the results as evidence.
+- "Usual", "as always" or "breakfast" means: choose items from the users favorites or purchase history which fit the request.
+- set "quantity" to the user requested amount or 1 by default.
+- ignore items already open on the list.
+- Only set due_date when a date is recognizable; otherwise null. Today's date is in the context.
+- The app only displays "reply" as a notice. the user cannot answer it. Never ask a question or wait for a response. 
+- If the request is unclear or crucial information is missing, state briefly what you could not determine and return empty lists.
+- If you do not need a tool call, answer directly with the JSON object.`;
 
-const ORGANIZE_PROMPT = `Du sortierst eine Einkaufsliste für einen Supermarkt.
-Antworte in der Sprache der Artikel und NUR mit einem JSON-Objekt, ohne Text davor oder danach:
+const ORGANIZE_PROMPT = `You sort a shopping list for a supermarket.
+Answer in the language of the items and respond ONLY with a JSON object, without text before or after:
 {
   "sections": [
     {"name": "Obst & Gemüse", "items": ["Apfel", "Banane"]}
   ]
 }
 
-Regeln:
-- Ordne JEDEN Artikel genau einem Bereich zu.
-- Bereiche in sinnvoller Laufreihenfolge im Supermarkt: Obst & Gemüse, Backwaren, Milchprodukte, Fleisch & Wurst, Konserven, Saucen & Gewürze, Süßes, Getränke, Tiefkühl, Reinigungsmittel, Sonstiges.
-- Verwende deutsche Bereichsnamen. Lasse leere Bereiche weg.
-- Erfinde keine Artikel und ändere keine Artikelnamen.`;
+Rules:
+- Assign EVERY item to exactly one section.
+- Sections in a sensible walking order through the supermarket: Obst & Gemüse, Backwaren, Fleisch & Wurst, Milchprodukte, Konserven, Saucen & Gewürze, Süßes, Getränke, Tiefkühl, Reinigungsmittel, Sonstiges.
+- Omit empty sections.
+- Do not invent items or change item names.`;
 
 // The mock has to behave like a useful default, not like a real model. This
 // keyword map is therefore deliberately small and easy to correct.
@@ -162,7 +174,18 @@ function chatCompletionsUrl(baseUrl) {
   return `${base}/openai/v1/chat/completions`;
 }
 
-function buildContext(store, config, now = new Date(), email = null) {
+// Only known pages reach the prompt. The client sends a path, never prompt
+// text, so a crafted value cannot smuggle instructions into the system context.
+function pageForPath(value) {
+  const pathname = String(value || '')
+    .split(/[?#]/)[0]
+    .replace(/\/+$/, '') || '/';
+  if (pathname === '/' || pathname === '/einkauf') return 'shopping';
+  if (pathname === '/todos') return 'todos';
+  return null;
+}
+
+function buildContext(store, config, now = new Date(), email = null, page = null) {
   const today = localDate(config.timezone, now);
   const stats = store.shoppingPurchaseStats(HISTORY_LIMIT, { today });
   const entries =
@@ -171,6 +194,8 @@ function buildContext(store, config, now = new Date(), email = null) {
       : store.listShoppingItems().map((item) => ({ ...item, type: 'item' }));
   const active = entries.filter((entry) => entry.type === 'item' && !entry.checked_at);
   const openTodos = store.listTodos().filter((todo) => todo.completed_at === null);
+  const favorites =
+    email && typeof store.listFavorites === 'function' ? store.listFavorites(email) : [];
 
   let userName = '';
   let reminderHour = config.reminderHour;
@@ -191,9 +216,11 @@ function buildContext(store, config, now = new Date(), email = null) {
     timezone: config.timezone,
     userName,
     reminderTime: formatTimeString(reminderHour, reminderMinute),
+    page: Object.hasOwn(PAGE_LABELS, page) ? page : null,
     stats,
     active: active.map((entry) => entry.name),
     openTodos: openTodos.map((todo) => todo.title),
+    favorites,
     activeNames: new Set(active.map((entry) => keyOf(entry.name))),
     openTodoKeys: new Set(openTodos.map((todo) => keyOf(todo.title))),
   };
@@ -201,22 +228,129 @@ function buildContext(store, config, now = new Date(), email = null) {
 
 function formatContext(context) {
   const lines = [
-    `Heute ist ${context.today} (${context.timezone}).`,
-    `Name des Nutzers: ${context.userName || 'unbekannt'}`,
-    `Eigene Erinnerungszeit: ${context.reminderTime} (${context.timezone})`,
-    `Offene Einkaufsliste: ${context.active.length ? context.active.join(', ') : '(leer)'}`,
+    `today is ${context.today} (${context.timezone}).`,
+    `User name: ${context.userName || 'unknown'}`,
+    `user reminder time: ${context.reminderTime} (${context.timezone})`,
+    `current shopping list: ${context.active.length ? context.active.join(', ') : '(empty)'}`,
   ];
-  if (context.openTodos.length) {
-    lines.push(`Offene To-dos: ${context.openTodos.join('; ')}`);
+  if (context.page) {
+    lines.push(`current app page: ${PAGE_LABELS[context.page]}`);
   }
-  lines.push('', 'Kaufverlauf (Name | Käufe | Menge gesamt | zuletzt gekauft | letzte Menge):');
-  if (!context.stats.length) lines.push('(noch kein Kaufverlauf)');
-  for (const row of context.stats) {
-    lines.push(
-      `${truncate(row.name, 120)} | ${purchaseCount(row)} | ${row.total_quantity ?? 0} | ${row.last_purchased_on || '-'} | ${row.last_quantity ?? 1}`,
-    );
+  if (context.favorites?.length) {
+    lines.push(`user favorites: ${context.favorites.join(', ')}`);
+  }
+  if (context.openTodos.length) {
+    lines.push(`current to-dos: ${context.openTodos.join('; ')}`);
   }
   return lines.join('\n');
+}
+
+// One small read-only tool. Each schema costs tokens on every request, so this
+// list stays deliberately short; history is the only context part big enough
+// to be worth a round trip.
+const TOOL_DEFINITIONS = [
+  {
+    type: 'function',
+    function: {
+      name: 'query_shopping_history',
+      description:
+        'Read the purchase history: per-item statistics and recent purchases. Optionally filter by part of an item name.',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: {
+            type: 'string',
+            description: 'Optional substring of an item name, e.g. "milk".',
+          },
+        },
+        additionalProperties: false,
+      },
+    },
+  },
+];
+
+function parseToolArguments(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value !== 'string') return null;
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function toolError(message) {
+  return JSON.stringify({ error: message });
+}
+
+function runTool(toolName, rawArguments, { store, email, today } = {}) {
+  if (toolName !== 'query_shopping_history') {
+    return toolError('Unknown tool.');
+  }
+
+  const args = parseToolArguments(rawArguments);
+  if (!args) return toolError('Invalid arguments: JSON object expected.');
+
+  const unknownArguments = Object.keys(args).filter((key) => key !== 'name');
+  if (unknownArguments.length > 0) {
+    return toolError(`Unknown arguments: ${unknownArguments.join(', ')}.`);
+  }
+
+  let filter = '';
+  if (args.name !== undefined && args.name !== null) {
+    if (typeof args.name !== 'string') {
+      return toolError('The "name" argument must be a string.');
+    }
+    filter = truncate(normalizeName(args.name), TOOL_NAME_MAX);
+  }
+
+  if (typeof store?.queryShoppingHistory !== 'function') {
+    return toolError('Purchase history is not available.');
+  }
+
+  let history;
+  try {
+    history = store.queryShoppingHistory({
+      limit: TOOL_HISTORY_QUERY_LIMIT,
+      topM: TOOL_HISTORY_QUERY_LIMIT,
+      today,
+      ...(filter ? { name: filter } : {}),
+    });
+  } catch {
+    return toolError('Purchase history could not be read.');
+  }
+
+  const filterKey = keyOf(filter);
+  const matches = (name) => !filterKey || keyOf(name).includes(filterKey);
+  const allStats = (Array.isArray(history?.stats) ? history.stats : []).filter(
+    (row) => row?.name && matches(row.name),
+  );
+  const allRecent = (Array.isArray(history?.list) ? history.list : []).filter(
+    (row) => row?.name && matches(row.name),
+  );
+
+  return JSON.stringify({
+    filter: filter || null,
+    stats: allStats.slice(0, TOOL_HISTORY_RESULT_LIMIT).map((row) => ({
+      name: truncate(row.name, 120),
+      purchase_count: row.purchase_count ?? 0,
+      total_quantity: row.total_quantity ?? 0,
+      last_quantity: row.last_quantity ?? 1,
+      first_purchased_on: row.first_purchased_on || null,
+      last_purchased_on: row.last_purchased_on || null,
+      days_since_last: row.days_since_last ?? null,
+    })),
+    recent: allRecent.slice(0, TOOL_HISTORY_RESULT_LIMIT).map((row) => ({
+      name: truncate(row.name, 120),
+      purchased_on: row.purchased_on || null,
+      market: truncate(row.market || '', 120) || null,
+      quantity: row.quantity ?? 1,
+    })),
+    truncated:
+      allStats.length > TOOL_HISTORY_RESULT_LIMIT ||
+      allRecent.length > TOOL_HISTORY_RESULT_LIMIT,
+  });
 }
 
 function parsePlan(text) {
@@ -349,9 +483,11 @@ function normalizePlan(raw, context) {
 
     seen.add(key);
     if (!stat) newCount += 1;
+    const quantity =
+      normalizeQuantity(entry?.quantity, { min: 1, max: 99, fallback: 1 }) ?? 1;
     shopping.push({
       name: stat ? stat.name : name,
-      source: stat ? 'history' : 'new',
+      quantity,
       count: stat ? purchaseCount(stat) : 0,
       last_purchased_on: stat ? stat.last_purchased_on : null,
       reason: truncate(entry?.reason, 160) || null,
@@ -395,6 +531,11 @@ function shiftDate(dateString, days) {
   return date.toISOString().slice(0, 10);
 }
 
+const ITEM_QUANTITY_PATTERNS = [
+  /^(\d{1,2})\s*[x×]\s+(.+)$/i,
+  /^(.+?)\s+[x×]\s*(\d{1,2})$/i,
+];
+
 function extractItems(text) {
   const cleaned = String(text || '')
     .replace(/^(bitte\s+)?(füge|fuege|add|nimm|packe|setze|kaufe?)\s+/i, '')
@@ -406,8 +547,23 @@ function extractItems(text) {
 
   return cleaned
     .split(/\s*(?:,|;|\bund\b|\bsowie\b)\s*/i)
-    .map((part) => part.trim())
-    .filter(Boolean)
+    .map((part) => {
+      const value = part.trim();
+      for (const [index, pattern] of ITEM_QUANTITY_PATTERNS.entries()) {
+        const match = value.match(pattern);
+        if (!match) continue;
+        const quantity =
+          normalizeQuantity(index === 0 ? match[1] : match[2], {
+            min: 1,
+            max: 99,
+            fallback: 1,
+          }) ?? 1;
+        const name = String(index === 0 ? match[2] : match[1]).trim();
+        if (name) return { name, quantity };
+      }
+      return { name: value, quantity: 1 };
+    })
+    .filter((item) => item.name)
     .slice(0, MAX_SHOPPING);
 }
 
@@ -461,7 +617,7 @@ function mockPlan({ text, context }) {
         if (BREAKFAST_HINTS.some((hint) => keyOf(row.name).includes(hint))) {
           shopping.push({
             name: row.name,
-            source: 'history',
+            quantity: row.last_quantity ?? 1,
             reason: `${purchaseCount(row)}× gekauft`,
           });
         }
@@ -471,14 +627,18 @@ function mockPlan({ text, context }) {
       const recurring = context.stats.filter((row) => purchaseCount(row) >= 2);
       const rows = recurring.length ? recurring : context.stats.slice(0, 5);
       for (const row of rows.slice(0, 8)) {
-        shopping.push({ name: row.name, source: 'history', reason: `${purchaseCount(row)}× gekauft` });
+        shopping.push({
+          name: row.name,
+          quantity: row.last_quantity ?? 1,
+          reason: `${purchaseCount(row)}× gekauft`,
+        });
       }
     } else {
-      for (const name of extractItems(text)) {
-        const stat = context.stats.find((row) => keyOf(row.name) === keyOf(name));
+      for (const item of extractItems(text)) {
+        const stat = context.stats.find((row) => keyOf(row.name) === keyOf(item.name));
         shopping.push({
-          name: stat ? stat.name : name,
-          source: stat ? 'history' : 'new',
+          name: stat ? stat.name : item.name,
+          quantity: item.quantity,
           reason: stat ? `${purchaseCount(stat)}× gekauft` : 'neu',
         });
       }
@@ -506,7 +666,25 @@ function mockPlan({ text, context }) {
   };
 }
 
-async function callChat({ messages, settings, email, today, fetchImpl }) {
+function toolSupportError(detail, model) {
+  return new AssistantError(
+    `Das Modell${model ? ` "${model}"` : ''} unterstützt keine Tool-Aufrufe. Bitte ein Modell mit Tool-Unterstützung konfigurieren.`,
+    {
+      status: 502,
+      detail: `HTTP 400: ${truncate(detail, 300)}`,
+    },
+  );
+}
+
+async function callChat({
+  messages,
+  settings,
+  email,
+  today,
+  fetchImpl,
+  jsonMode = true,
+  tools = null,
+}) {
   const url = chatCompletionsUrl(settings.baseUrl);
   if (!url) {
     throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
@@ -515,7 +693,8 @@ async function callChat({ messages, settings, email, today, fetchImpl }) {
   const payload = {
     model: settings.model,
     messages,
-    response_format: { type: 'json_object' },
+    ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+    ...(Array.isArray(tools) && tools.length > 0 ? { tools } : {}),
     max_tokens: 800,
     stream: false,
   };
@@ -543,55 +722,99 @@ async function callChat({ messages, settings, email, today, fetchImpl }) {
   }
 
   let response = await send(payload);
-  // Compatible gateways differ on response_format and on the token field name.
-  // Retry once with the parameter they are most likely to accept.
+  let errorDetail = '';
+  // Compatible gateways differ on response_format and the token field name.
+  // Retry once with the parameter they are most likely to accept. Tools are
+  // required for the assistant, so a gateway or model that rejects them is a
+  // configuration error rather than a reason to fall back to another prompt.
   if (response.status === 400) {
-    const detail = await response.text().catch(() => '');
+    errorDetail = await response.text().catch(() => '');
     const fallback = { ...payload };
-    if (/max_tokens|max_completion_tokens/i.test(detail)) {
+    let retry = false;
+    if (/max_tokens|max_completion_tokens/i.test(errorDetail) && payload.max_tokens !== undefined) {
       delete fallback.max_tokens;
       fallback.max_completion_tokens = 800;
-    } else {
+      retry = true;
+    } else if (payload.tools) {
+      throw toolSupportError(errorDetail, settings.model);
+    } else if (payload.response_format) {
       delete fallback.response_format;
+      retry = true;
     }
-    response = await send(fallback);
+    if (retry) {
+      response = await send(fallback);
+      if (response.status === 400) {
+        errorDetail = await response.text().catch(() => '');
+        if (fallback.tools) throw toolSupportError(errorDetail, settings.model);
+      } else {
+        errorDetail = '';
+      }
+    }
   }
 
   if (!response.ok) {
-    const detail = await response.text().catch(() => '');
+    if (!errorDetail) errorDetail = await response.text().catch(() => '');
     throw new AssistantError('Der Assistent ist gerade nicht erreichbar.', {
       status: 502,
-      detail: `HTTP ${response.status}: ${truncate(detail, 300)}`,
+      detail: `HTTP ${response.status}: ${truncate(errorDetail, 300)}`,
     });
   }
 
   const data = await response.json().catch(() => null);
-  let content = data?.choices?.[0]?.message?.content;
+  const message = data?.choices?.[0]?.message;
+  let content = message?.content;
   if (Array.isArray(content)) {
     content = content.map((part) => part?.text || '').join('');
   }
-  if (typeof content !== 'string') {
+  const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+  if (typeof content !== 'string' && toolCalls.length === 0) {
     throw new AssistantError('Der Assistent hat keine Antwort geliefert.');
   }
-  return content;
+  return { content: typeof content === 'string' ? content : '', toolCalls };
 }
 
-async function callOpenAI({ text, context, settings, email, fetchImpl }) {
-  const content = await callChat({
+async function callOpenAIWithTools({ text, context, settings, email, fetchImpl, store }) {
+  const messages = [
+    { role: 'system', content: SYSTEM_PROMPT },
+    { role: 'user', content: `${formatContext(context)}\n\nAnfrage: ${text}` },
+  ];
+  const first = await callChat({
+    messages,
+    settings,
+    email,
+    today: context.today,
+    fetchImpl,
+    jsonMode: false,
+    tools: TOOL_DEFINITIONS,
+  });
+  if (first.toolCalls.length === 0) return parsePlan(first.content);
+
+  const toolMessages = first.toolCalls.map((toolCall, index) => ({
+    role: 'tool',
+    tool_call_id: toolCall?.id || `tool-${index + 1}`,
+    content: runTool(toolCall?.function?.name, toolCall?.function?.arguments, {
+      store,
+      email,
+      today: context.today,
+    }),
+  }));
+  const second = await callChat({
     messages: [
-      { role: 'system', content: SYSTEM_PROMPT },
-      { role: 'user', content: `${formatContext(context)}\n\nAnfrage: ${text}` },
+      ...messages,
+      { role: 'assistant', content: first.content || null, tool_calls: first.toolCalls },
+      ...toolMessages,
     ],
     settings,
     email,
     today: context.today,
     fetchImpl,
+    jsonMode: true,
   });
-  return parsePlan(content);
+  return parsePlan(second.content);
 }
 
 async function callOpenAISections({ items, settings, email, today, fetchImpl }) {
-  const content = await callChat({
+  const response = await callChat({
     messages: [
       { role: 'system', content: ORGANIZE_PROMPT },
       { role: 'user', content: `Artikel:\n${items.join('\n')}` },
@@ -601,7 +824,7 @@ async function callOpenAISections({ items, settings, email, today, fetchImpl }) 
     today,
     fetchImpl,
   });
-  return parseSections(content);
+  return parseSections(response.content);
 }
 
 function createAssistant({
@@ -623,16 +846,23 @@ function createAssistant({
     provider === 'mock' ||
     (provider === 'openai' &&
       Boolean(settings.baseUrl && settings.apiKey && settings.model));
-
-  async function propose({ text, email }) {
+  async function propose({ text, email, page = null }) {
     if (!enabled) {
       throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
     }
-    const context = buildContext(store, config, now(), email);
+    const contextPage = Object.hasOwn(PAGE_LABELS, page) ? page : pageForPath(page);
+    const context = buildContext(store, config, now(), email, contextPage);
     const raw =
       provider === 'mock'
         ? mockPlan({ text, context })
-        : await callOpenAI({ text, context, settings, email, fetchImpl });
+        : await callOpenAIWithTools({
+            text,
+            context,
+            settings,
+            email,
+            fetchImpl,
+            store,
+          });
     return { ...normalizePlan(raw, context), provider };
   }
 
@@ -643,15 +873,22 @@ function createAssistant({
     const context = buildContext(store, config, now(), email);
     const normalized = normalizePlan(plan, context);
 
-    const names = normalized.shopping.map((entry) => entry.name);
+    const items = normalized.shopping.map((entry) => ({
+      name: entry.name,
+      quantity: entry.quantity,
+    }));
     const shopping =
       typeof store.addShoppingEntries === 'function'
         ? store
-            .addShoppingEntries({ names, email, source: 'ai' })
-            .map((entry) => ({ name: entry.name, created: true }))
-        : names.map((name) => {
-            const result = store.addShoppingItem({ name, email });
-            return { name: result.item.name, created: result.created };
+            .addShoppingEntries({ names: items, email, source: 'ai' })
+            .map((entry) => ({ name: entry.name, quantity: entry.quantity, created: true }))
+        : items.map((item) => {
+            const result = store.addShoppingItem({ ...item, email });
+            return {
+              name: result.item.name,
+              quantity: result.item.quantity,
+              created: result.created,
+            };
           });
 
     const todos = normalized.todos.map((entry) => {
@@ -737,6 +974,7 @@ function createAssistant({
 module.exports = {
   AssistantError,
   SYSTEM_PROMPT,
+  TOOL_DEFINITIONS,
   buildContext,
   chatCompletionsUrl,
   createAssistant,
@@ -745,6 +983,8 @@ module.exports = {
   mockSections,
   normalizePlan,
   normalizeSections,
+  pageForPath,
   parsePlan,
   parseSections,
+  runTool,
 };

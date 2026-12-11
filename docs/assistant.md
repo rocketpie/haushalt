@@ -36,4 +36,35 @@ as the default model when a real provider is configured. Keep
 endpoint and direct provider keys remain alternatives. The API key stays on the
 server and is never sent to the browser.
 
+## Tool calling
 
+The purchase history used to be pasted into every prompt. It is now fetched by
+the model through one read-only tool, `query_shopping_history`, so prompts only
+carry the small context (favorites, open entries, open todos) and the history is
+only paid for when the request needs it. The optional `name` argument filters
+the history for drill-down questions such as "when did I buy X?" or "where did I buy these peas?" can be answered from the same tool result.
+
+All model-facing instructions are English: the system prompt, the organizer
+prompt, tool descriptions, tool errors and the context labels. Item names,
+to-dos and the user-facing reply stay in the user's language; the organizer
+still returns German supermarket section names.
+
+- **At most two model calls.** The first call sends the compact context and the
+  tool definitions without `response_format`. If the model answers with the plan
+  directly, the request stops there. Only when it returns `tool_calls` does the
+  second call run: it appends the tool results, sets
+  `response_format: json_object` and omits `tools`.
+- **Read-only on purpose.** Write tools would not fit the two-call budget: their
+  results would only be visible in the second call, which no longer allows
+  tools, and phrases like "the usual" would need a third call. Writes stay on the
+  existing plan path with normalize, dedupe, limits and snapshots as undo.
+- **One small schema.** Every tool definition costs tokens on every request.
+  Favorites and open entries stay inline because there are few of them and
+  `normalizePlan` needs the open names anyway.
+- **No fallback.** Tools are required. If a gateway or model rejects `tools`
+  with a 400, the assistant stops with a clear configuration error that names
+  the model and asks for a tool-capable one. It does not silently switch to
+  another prompt.
+
+A test against the real gateway is still missing; in particular `tool_choice`
+and parallel tool calls should be observed there. See `TODO.md`.

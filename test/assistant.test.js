@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
 const {
+  TOOL_DEFINITIONS,
   buildContext,
   chatCompletionsUrl,
   createAssistant,
@@ -12,15 +13,33 @@ const {
   mockSections,
   normalizePlan,
   normalizeSections,
+  pageForPath,
   parsePlan,
+  runTool,
 } = require('../src/assistant');
 const { buildConfig } = require('../src/config');
 
-function fakeStore({ stats = [], active = [], todos = [] } = {}) {
+function fakeStore({
+  stats = [],
+  active = [],
+  todos = [],
+  favorites = [],
+  history = { stats: [], list: [] },
+} = {}) {
   return {
     shoppingPurchaseStats: () => stats,
     listShoppingItems: () => active,
     listTodos: () => todos,
+    listFavorites: () => favorites,
+    queryShoppingHistory: () => history,
+  };
+}
+
+function chatResponse(message) {
+  return {
+    ok: true,
+    status: 200,
+    json: async () => ({ choices: [{ message }] }),
   };
 }
 
@@ -31,6 +50,19 @@ function testConfig(env = {}) {
     HOUSEHOLD_TIMEZONE: 'Europe/Berlin',
     ...env,
   });
+}
+
+function openAIConfig() {
+  return testConfig({
+    ASSISTANT_PROVIDER: 'openai',
+    ASSISTANT_BASE_URL: 'https://llm.test',
+    ASSISTANT_API_KEY: 'test-key',
+    ASSISTANT_MODEL: 'cheap-model',
+  });
+}
+
+function fixedNow() {
+  return new Date('2026-12-06T10:00:00Z');
 }
 
 test('chat completions URL supports OpenCode Go and plain OpenAI bases', () => {
@@ -93,26 +125,79 @@ test('normalizePlan drops active items, duplicates and invalid dates', () => {
     plan.shopping.map((item) => item.name),
     ['Hafermilch', 'Croissants'],
   );
-  assert.equal(plan.shopping[0].source, 'history');
-  assert.equal(plan.shopping[1].source, 'new');
   assert.equal(plan.todos.length, 1);
   assert.equal(plan.todos[0].title, 'Steuer');
   assert.equal(plan.todos[0].due_date, null);
   assert.ok(plan.skipped.some((entry) => entry.reason === 'active'));
 });
 
+test('normalizePlan clamps assistant quantities to 1-99', () => {
+  const context = buildContext(fakeStore(), testConfig(), fixedNow());
+  const plan = normalizePlan(
+    {
+      reply: 'ok',
+      shopping: [
+        { name: 'Milch', quantity: 3 },
+        { name: 'Eier', quantity: '2' },
+        { name: 'Brot', quantity: 0 },
+        { name: 'Butter', quantity: 100 },
+        { name: 'Käse', quantity: 2.5 },
+      ],
+      todos: [],
+    },
+    context,
+  );
+
+  assert.deepEqual(
+    plan.shopping.map((item) => [item.name, item.quantity]),
+    [
+      ['Milch', 3],
+      ['Eier', 2],
+      ['Brot', 1],
+      ['Butter', 1],
+      ['Käse', 1],
+    ],
+  );
+});
+
+test('apply passes assistant quantities to the shopping store', () => {
+  const received = [];
+  const store = {
+    ...fakeStore(),
+    addShoppingEntries: ({ names }) => {
+      received.push(...names);
+      return names.map((item) => ({ name: item.name, quantity: item.quantity }));
+    },
+  };
+  const assistant = createAssistant({ config: testConfig(), store, now: fixedNow });
+
+  const result = assistant.apply({
+    plan: {
+      reply: 'ok',
+      shopping: [{ name: 'Milch', quantity: 4 }],
+      todos: [],
+    },
+    email: 'member@example.org',
+  });
+
+  assert.deepEqual(received, [{ name: 'Milch', quantity: 4 }]);
+  assert.deepEqual(result.applied.shopping, [
+    { name: 'Milch', quantity: 4, created: true },
+  ]);
+});
+
 test('assistant context always contains the user name and reminder time', () => {
   const config = testConfig();
   const store = {
     ...fakeStore(),
-    findUserByEmail: () => ({ name: 'Lars' }),
+    findUserByEmail: () => ({ name: 'jens' }),
     getUserSettings: () => ({ reminder_hour: 7, reminder_minute: 30 }),
   };
-  const context = buildContext(store, config, new Date('2026-12-06T10:00:00Z'), 'lars@example.org');
+  const context = buildContext(store, config, new Date('2026-12-06T10:00:00Z'), 'jens@example.org');
   const text = formatContext(context);
 
-  assert.match(text, /Name des Nutzers: Lars/);
-  assert.match(text, /Eigene Erinnerungszeit: 07:30/);
+  assert.match(text, /User name: jens/);
+  assert.match(text, /user reminder time: 07:30/);
 });
 
 test('assistant history stats use the household local date', () => {
@@ -155,7 +240,7 @@ test('the mock selects breakfast-like items from the purchase history', () => {
         name: 'Hafermilch',
         purchase_count: 14,
         total_quantity: 14,
-        last_quantity: 1,
+        last_quantity: 2,
         last_purchased_on: '2026-11-28',
       },
       {
@@ -188,6 +273,7 @@ test('the mock selects breakfast-like items from the purchase history', () => {
     plan.shopping.map((item) => item.name),
     ['Hafermilch', 'Brot', 'Eier'],
   );
+  assert.equal(plan.shopping[0].quantity, 2);
   assert.equal(plan.shopping[0].reason, '14× gekauft');
   assert.ok(!plan.shopping.some((item) => item.name === 'Spülmittel'));
 });
@@ -201,7 +287,19 @@ test('the mock handles explicit item lists and simple todos', () => {
     shopping.shopping.map((item) => item.name),
     ['Milch', 'Eier'],
   );
-  assert.equal(shopping.shopping[0].source, 'new');
+  assert.deepEqual(
+    shopping.shopping.map((item) => item.quantity),
+    [1, 1],
+  );
+
+  const withQuantities = mockPlan({ text: '2x Milch und Eier x3', context });
+  assert.deepEqual(
+    withQuantities.shopping.map((item) => [item.name, item.quantity]),
+    [
+      ['Milch', 2],
+      ['Eier', 3],
+    ],
+  );
 
   const todo = mockPlan({ text: 'Morgen Müll rausbringen', context });
   assert.equal(todo.shopping.length, 0);
@@ -209,13 +307,235 @@ test('the mock handles explicit item lists and simple todos', () => {
   assert.equal(todo.todos[0].due_date, '2026-12-07');
 });
 
-test('the OpenAI adapter retries without response_format and parses the plan', async () => {
-  const config = testConfig({
-    ASSISTANT_PROVIDER: 'openai',
-    ASSISTANT_BASE_URL: 'https://llm.test',
-    ASSISTANT_API_KEY: 'test-key',
-    ASSISTANT_MODEL: 'cheap-model',
+test('the OpenAI adapter fetches history through a tool round and then asks for the plan', async () => {
+  const config = openAIConfig();
+  const history = {
+    stats: [
+      {
+        name: 'Hafermilch',
+        purchase_count: 7,
+        total_quantity: 9,
+        last_quantity: 2,
+        first_purchased_on: '2026-11-01',
+        last_purchased_on: '2026-12-01',
+        days_since_last: 5,
+      },
+      {
+        name: 'Spülmittel',
+        purchase_count: 3,
+        total_quantity: 3,
+        last_quantity: 1,
+        first_purchased_on: '2026-10-01',
+        last_purchased_on: '2026-11-20',
+        days_since_last: 16,
+      },
+    ],
+    list: [
+      { name: 'Hafermilch', purchased_on: '2026-12-01', market: 'Familia', quantity: 2 },
+      { name: 'Spülmittel', purchased_on: '2026-11-20', market: 'Rewe', quantity: 1 },
+    ],
+  };
+  const historyRequests = [];
+  const store = {
+    ...fakeStore({
+      stats: [history.stats[0]],
+      favorites: ['Brot'],
+    }),
+    queryShoppingHistory: (options) => {
+      historyRequests.push(options);
+      return history;
+    },
+  };
+
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push({ url, headers: options.headers, body });
+    if (calls.length === 1) {
+      return chatResponse({
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'query_shopping_history', arguments: '{"name":"Hafer"}' },
+          },
+        ],
+      });
+    }
+    return chatResponse({
+      role: 'assistant',
+      content: '{"reply":"ok","shopping":[{"name":"Hafermilch","quantity":3}],"todos":[]}',
+    });
+  };
+
+  const assistant = createAssistant({ config, store, fetchImpl, now: fixedNow });
+  const result = await assistant.propose({
+    text: 'Was kaufen wir immer?',
+    email: 'member@example.org',
+    page: '/todos',
   });
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].body.tools, TOOL_DEFINITIONS);
+  assert.equal(calls[0].body.response_format, undefined);
+  assert.doesNotMatch(calls[0].body.messages[1].content, /Purchase history/);
+  assert.match(calls[0].body.messages[1].content, /current app page: to-dos/);
+  assert.match(calls[0].body.messages[1].content, /user favorites: Brot/);
+  assert.equal(calls[0].headers['x-opencode-session'].startsWith('haushalt-'), true);
+
+  assert.equal(calls[1].body.tools, undefined);
+  assert.equal(calls[1].body.response_format.type, 'json_object');
+  assert.deepEqual(calls[1].headers, calls[0].headers);
+  const assistantMessage = calls[1].body.messages.at(-2);
+  assert.equal(assistantMessage.role, 'assistant');
+  assert.equal(assistantMessage.tool_calls[0].id, 'call_1');
+  const toolMessage = calls[1].body.messages.at(-1);
+  assert.equal(toolMessage.role, 'tool');
+  assert.equal(toolMessage.tool_call_id, 'call_1');
+  const toolResult = JSON.parse(toolMessage.content);
+  assert.equal(toolResult.filter, 'Hafer');
+  assert.deepEqual(toolResult.stats.map((row) => row.name), ['Hafermilch']);
+  assert.deepEqual(toolResult.recent.map((row) => row.name), ['Hafermilch']);
+  assert.equal(toolResult.stats[0].last_quantity, 2);
+  assert.equal(toolResult.stats[0].days_since_last, 5);
+  assert.equal(toolResult.recent[0].market, 'Familia');
+
+  assert.deepEqual(historyRequests, [
+    { limit: 500, topM: 500, today: '2026-12-06', name: 'Hafer' },
+  ]);
+  assert.equal(result.provider, 'openai');
+  assert.deepEqual(
+    result.shopping.map((item) => item.name),
+    ['Hafermilch'],
+  );
+  assert.equal(result.shopping[0].quantity, 3);
+});
+
+test('the OpenAI adapter answers directly without a tool round', async () => {
+  const config = openAIConfig();
+  const store = fakeStore();
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push({ url, headers: options.headers, body });
+    return chatResponse({
+      role: 'assistant',
+      content: '{"reply":"ok","shopping":[],"todos":[]}',
+    });
+  };
+
+  const assistant = createAssistant({ config, store, fetchImpl, now: fixedNow });
+  await assistant.propose({ text: 'Hallo', email: 'member@example.org' });
+
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body.tools, TOOL_DEFINITIONS);
+  assert.equal(calls[0].body.response_format, undefined);
+  assert.doesNotMatch(calls[0].body.messages[1].content, /Purchase history/);
+});
+
+test('the OpenAI adapter fails clearly when the model rejects tools', async () => {
+  const config = openAIConfig();
+  const store = fakeStore();
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    return {
+      ok: false,
+      status: 400,
+      text: async () => 'tools are not supported',
+    };
+  };
+
+  const assistant = createAssistant({ config, store, fetchImpl, now: fixedNow });
+  await assert.rejects(
+    assistant.propose({ text: 'Frühstück', email: 'member@example.org' }),
+    (error) => {
+      assert.equal(error.status, 502);
+      assert.match(error.message, /cheap-model/);
+      assert.match(error.message, /Tool-Unterstützung/);
+      assert.match(error.detail, /HTTP 400/);
+      return true;
+    },
+  );
+
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].tools, TOOL_DEFINITIONS);
+});
+
+test('runTool rejects unknown tools and invalid arguments without touching the store', () => {
+  let storeCalls = 0;
+  const store = {
+    queryShoppingHistory: () => {
+      storeCalls += 1;
+      return { stats: [], list: [] };
+    },
+  };
+
+  assert.match(JSON.parse(runTool('add_shopping_item', {}, { store })).error, /Unknown tool/);
+  assert.match(
+    JSON.parse(runTool('query_shopping_history', '{not json', { store })).error,
+    /Invalid/,
+  );
+  assert.match(
+    JSON.parse(runTool('query_shopping_history', { limit: 5 }, { store })).error,
+    /Unknown arguments/,
+  );
+  assert.match(
+    JSON.parse(runTool('query_shopping_history', { name: 42 }, { store })).error,
+    /"name"/,
+  );
+  assert.equal(storeCalls, 0);
+});
+
+test('runTool filters, limits and trims the shopping history', () => {
+  const stats = Array.from({ length: 505 }, (_, index) => ({
+    name: index === 0 ? 'Hafermilch' : `Artikel ${index}`,
+    purchase_count: index + 1,
+    total_quantity: index + 1,
+    last_quantity: 1,
+    first_purchased_on: '2026-11-01',
+    last_purchased_on: '2026-12-01',
+    days_since_last: index,
+  }));
+  const list = Array.from({ length: 505 }, (_, index) => ({
+    name: index === 0 ? 'Hafermilch' : `Artikel ${index}`,
+    purchased_on: '2026-12-01',
+    market: index === 0 ? 'Familia' : 'Rewe',
+    quantity: 1,
+  }));
+  let receivedOptions = null;
+  const store = {
+    queryShoppingHistory: (options) => {
+      receivedOptions = options;
+      return { stats, list };
+    },
+  };
+
+  const filtered = JSON.parse(
+    runTool('query_shopping_history', { name: '  hafer  ' }, { store }),
+  );
+  assert.equal(receivedOptions.name, 'hafer');
+  assert.deepEqual(filtered.stats.map((row) => row.name), ['Hafermilch']);
+  assert.deepEqual(filtered.recent.map((row) => row.name), ['Hafermilch']);
+  assert.equal(filtered.recent[0].market, 'Familia');
+  assert.equal(filtered.truncated, false);
+
+  const limited = JSON.parse(runTool('query_shopping_history', {}, { store }));
+  assert.equal(limited.stats.length, 500);
+  assert.equal(limited.recent.length, 500);
+  assert.equal(limited.truncated, true);
+});
+
+test('page paths map to known pages and the compact context omits history', () => {
+  assert.equal(pageForPath('/'), 'shopping');
+  assert.equal(pageForPath('/einkauf'), 'shopping');
+  assert.equal(pageForPath('/todos?x=1'), 'todos');
+  assert.equal(pageForPath('/aenderungen'), null);
+
+  const config = testConfig();
   const store = fakeStore({
     stats: [
       {
@@ -226,54 +546,14 @@ test('the OpenAI adapter retries without response_format and parses the plan', a
         last_purchased_on: '2026-12-01',
       },
     ],
+    favorites: ['Hafermilch'],
   });
+  const context = buildContext(store, config, fixedNow(), 'member@example.org', 'todos');
+  const compact = formatContext(context);
 
-  const calls = [];
-  const fetchImpl = async (url, options) => {
-    const body = JSON.parse(options.body);
-    calls.push({ url, headers: options.headers, body });
-    if (calls.length === 1) {
-      return {
-        ok: false,
-        status: 400,
-        text: async () => 'response_format is not supported',
-      };
-    }
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({
-        choices: [
-          {
-            message: {
-              content:
-                '```json\n{"reply":"ok","shopping":[{"name":"Hafermilch"}],"todos":[]}\n```',
-            },
-          },
-        ],
-      }),
-    };
-  };
-
-  const assistant = createAssistant({ config, store, fetchImpl });
-  assert.equal(assistant.enabled, true);
-  const result = await assistant.propose({
-    text: 'Frühstück',
-    email: 'member@example.org',
-  });
-
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].url, 'https://llm.test/openai/v1/chat/completions');
-  assert.equal(calls[0].headers.authorization, 'Bearer test-key');
-  assert.equal(calls[0].headers['x-opencode-session'].startsWith('haushalt-'), true);
-  assert.equal(calls[0].body.response_format.type, 'json_object');
-  assert.equal(calls[1].body.response_format, undefined);
-  assert.equal(result.provider, 'openai');
-  assert.deepEqual(
-    result.shopping.map((item) => item.name),
-    ['Hafermilch'],
-  );
-  assert.equal(result.shopping[0].source, 'history');
+  assert.match(compact, /current app page: to-dos/);
+  assert.match(compact, /user favorites: Hafermilch/);
+  assert.doesNotMatch(compact, /Purchase history/);
 });
 
 test('openai without a key is disabled and the default is the mock provider', async () => {

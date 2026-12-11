@@ -289,7 +289,7 @@
   function focusShoppingEditor() {
     const input = $('#shopping-active')?.querySelector('.item.is-editing .item-edit-name');
     if (!input) return;
-    input.focus();
+    input.focus({ preventScroll: true });
     input.select();
   }
 
@@ -430,7 +430,7 @@
       row.dataset.editing = editing ? '1' : '0';
       if (!pending && !editing) row.append(dragHandle());
 
-      if (!delimiter) {
+      if (!delimiter && !editing) {
         const label = el('label', 'check');
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
@@ -1435,7 +1435,10 @@
     assistantProposal.replaceChildren(el('p', 'assistant-reply', 'Einen Moment …'));
 
     try {
-      const result = await api('/api/assistant', { method: 'POST', body: { text } });
+      const result = await api('/api/assistant', {
+        method: 'POST',
+        body: { text, path: window.location.pathname },
+      });
       await loadAll();
       renderAssistantResult(result);
       if (composerText) composerText.value = '';
