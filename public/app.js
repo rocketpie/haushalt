@@ -587,7 +587,6 @@
 
           row.append(
             deleteButton(`„${entry.name}“ löschen`, async () => {
-              if (!window.confirm(`„${entry.name}“ löschen?`)) return;
               try {
                 await api(`/api/shopping/${entry.id}`, { method: 'DELETE' });
                 editingShoppingId = null;
@@ -1170,7 +1169,6 @@
         label,
         main,
         deleteButton(`„${todo.title}“ löschen`, async () => {
-          if (!window.confirm(`„${todo.title}“ löschen?`)) return;
           try {
             await api(`/api/todos/${todo.id}`, { method: 'DELETE' });
             await loadTodos();
