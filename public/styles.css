@@ -1316,6 +1316,36 @@ input[type="checkbox"] {
   pointer-events: auto;
 }
 
+.composer-suggestions {
+  width: min(760px, calc(100% - 32px));
+  max-height: min(35vh, 240px);
+  margin: 0 auto 8px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+}
+
+.composer-suggestion {
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.94rem;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.composer-suggestion:last-child {
+  border-bottom: 0;
+}
+
+.composer-suggestion:hover,
+.composer-suggestion.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
 .assistant-reply {
   margin: 0 0 10px;
   font-size: 0.9rem;

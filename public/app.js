@@ -406,7 +406,6 @@
 
     const emptyEl = $('#shopping-empty');
     const countEl = $('#shopping-count');
-    const suggestionsEl = $('#shopping-suggestions');
     const favorites = new Set((data.favorites || []).map(nameKey));
 
     activeEl.replaceChildren();
@@ -620,12 +619,9 @@
 
     emptyEl.hidden = entries.length !== 0;
 
-    suggestionsEl.replaceChildren();
-    for (const name of data.suggestions || []) {
-      const option = document.createElement('option');
-      option.value = name;
-      suggestionsEl.append(option);
-    }
+    // Favourites, entries and history all change here, which is exactly when
+    // the composer's suggestion ranking needs a refresh.
+    renderComposerSuggestions();
   }
 
   async function loadShopping() {
@@ -1249,11 +1245,164 @@
   const composerAsk = $('#composer-ask');
   const composerAdd = $('#composer-add');
   const assistantProposal = $('#assistant-proposal');
+  const composerSuggestions = $('#composer-suggestions');
   const composerKind = composerForm?.dataset.kind || 'shopping';
+
+  let visibleSuggestionNames = [];
+  let activeSuggestionIndex = -1;
 
   function setComposerBusy(busy) {
     for (const button of [composerAsk, composerAdd]) {
       if (button) button.disabled = busy;
+    }
+  }
+
+  // ------------------------------------------------------- suggestions
+
+  function suggestionOptionDomId(index) {
+    return `composer-suggestion-${index}`;
+  }
+
+  function suggestionNamesForCurrentShoppingInput() {
+    const suggestionBuilder = window.HaushaltSuggestions;
+    const shopping = state.shopping;
+    if (composerKind !== 'shopping' || !suggestionBuilder || !shopping) return [];
+
+    const openItemNames = (shopping.entries || [])
+      .filter((entry) => entry.type === 'item' && !entry.checked_at)
+      .map((entry) => entry.name);
+
+    return suggestionBuilder.buildShoppingSuggestions({
+      typedText: composerText?.value || '',
+      favoriteNames: shopping.favorites || [],
+      historyNames: shopping.suggestions || [],
+      openItemNames,
+      maximumCount: 3,
+    });
+  }
+
+  function syncComposerSuggestionAria() {
+    if (!composerText) return;
+    const isOpen = Boolean(composerSuggestions && !composerSuggestions.hidden);
+    composerText.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    if (isOpen && activeSuggestionIndex >= 0) {
+      composerText.setAttribute(
+        'aria-activedescendant',
+        suggestionOptionDomId(activeSuggestionIndex),
+      );
+    } else {
+      composerText.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function hideComposerSuggestions() {
+    visibleSuggestionNames = [];
+    activeSuggestionIndex = -1;
+    if (composerSuggestions) {
+      composerSuggestions.hidden = true;
+      composerSuggestions.replaceChildren();
+    }
+    syncComposerSuggestionAria();
+  }
+
+  function setActiveSuggestion(nextIndex) {
+    const count = visibleSuggestionNames.length;
+    if (count === 0) return;
+    activeSuggestionIndex = ((nextIndex % count) + count) % count;
+    if (!composerSuggestions) return;
+
+    for (const [index, option] of [...composerSuggestions.children].entries()) {
+      const isActive = index === activeSuggestionIndex;
+      option.classList.toggle('is-active', isActive);
+      option.setAttribute('aria-selected', String(isActive));
+    }
+    syncComposerSuggestionAria();
+    composerSuggestions.children[activeSuggestionIndex]?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function renderComposerSuggestions() {
+    if (!composerSuggestions) return;
+    // Background refreshes call this too; only show the popover while the
+    // composer actually has focus.
+    if (document.activeElement !== composerText) {
+      hideComposerSuggestions();
+      return;
+    }
+
+    const names = suggestionNamesForCurrentShoppingInput();
+    visibleSuggestionNames = names;
+    activeSuggestionIndex = -1;
+    composerSuggestions.replaceChildren();
+
+    names.forEach((name, index) => {
+      const option = document.createElement('div');
+      option.className = 'composer-suggestion';
+      option.id = suggestionOptionDomId(index);
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', 'false');
+      option.textContent = name;
+      // pointerdown runs before the input's blur, so a tap cannot remove the
+      // option before the selection lands.
+      option.addEventListener('pointerdown', (event) => {
+        event.preventDefault();
+        selectComposerSuggestion(name);
+      });
+      composerSuggestions.append(option);
+    });
+
+    composerSuggestions.hidden = names.length === 0;
+    syncComposerSuggestionAria();
+  }
+
+  async function addShoppingItem(name, quantity) {
+    let queuedOffline = false;
+    if (navigator.onLine) {
+      try {
+        const result = await api('/api/shopping', { method: 'POST', body: { name, quantity } });
+        toast(result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.', 'success');
+      } catch (error) {
+        if (error.status) throw error;
+        queuedOffline = addOfflineItem(name, quantity);
+        toast(
+          queuedOffline
+            ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
+            : 'Steht schon auf der Liste.',
+          queuedOffline ? 'success' : 'info',
+        );
+      }
+    } else {
+      queuedOffline = addOfflineItem(name, quantity);
+      toast(
+        queuedOffline
+          ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
+          : 'Steht schon auf der Liste.',
+        queuedOffline ? 'success' : 'info',
+      );
+    }
+    if (queuedOffline && navigator.onLine) await syncShopping();
+  }
+
+  async function selectComposerSuggestion(name) {
+    if (!name || composerKind !== 'shopping') return;
+
+    // Clearing before the request prevents a load/render in between from
+    // reopening the popover for the same typed text.
+    hideComposerSuggestions();
+    if (composerText) composerText.value = '';
+    if (assistantProposal) {
+      assistantProposal.hidden = true;
+      assistantProposal.replaceChildren();
+    }
+
+    setComposerBusy(true);
+    try {
+      await addShoppingItem(name, 1);
+      if (readQueue().length === 0) await loadAll();
+      composerText?.focus();
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      setComposerBusy(false);
     }
   }
 
@@ -1280,6 +1429,7 @@
     const text = composerText?.value.trim() || '';
     if (!text || !assistantProposal) return;
 
+    hideComposerSuggestions();
     setComposerBusy(true);
     assistantProposal.hidden = false;
     assistantProposal.replaceChildren(el('p', 'assistant-reply', 'Einen Moment …'));
@@ -1304,6 +1454,7 @@
     const { name, quantity } = composerKind === 'todos' ? { name: raw, quantity: 1 } : parseShoppingInput(raw);
     if (!name) return;
 
+    hideComposerSuggestions();
     if (assistantProposal) {
       assistantProposal.hidden = true;
       assistantProposal.replaceChildren();
@@ -1315,34 +1466,7 @@
         await api('/api/todos', { method: 'POST', body: { title: name } });
         toast('To-do hinzugefügt.', 'success');
       } else {
-        let queuedOffline = false;
-        if (navigator.onLine) {
-          try {
-            const result = await api('/api/shopping', { method: 'POST', body: { name, quantity } });
-            toast(
-              result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.',
-              'success',
-            );
-          } catch (error) {
-            if (error.status) throw error;
-            queuedOffline = addOfflineItem(name, quantity);
-            toast(
-              queuedOffline
-                ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
-                : 'Steht schon auf der Liste.',
-              queuedOffline ? 'success' : 'info',
-            );
-          }
-        } else {
-          queuedOffline = addOfflineItem(name, quantity);
-          toast(
-            queuedOffline
-              ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
-              : 'Steht schon auf der Liste.',
-            queuedOffline ? 'success' : 'info',
-          );
-        }
-        if (queuedOffline && navigator.onLine) await syncShopping();
+        await addShoppingItem(name, quantity);
       }
       composerText.value = '';
       if (readQueue().length === 0) await loadAll();
@@ -1361,6 +1485,38 @@
     });
     composerAsk?.addEventListener('click', askAssistant);
   }
+
+  if (composerText && composerSuggestions) {
+    composerText.addEventListener('input', renderComposerSuggestions);
+    composerText.addEventListener('focus', renderComposerSuggestions);
+    composerText.addEventListener('blur', hideComposerSuggestions);
+    composerText.addEventListener('keydown', (event) => {
+      const suggestionsOpen =
+        !composerSuggestions.hidden && visibleSuggestionNames.length > 0;
+
+      if (event.key === 'ArrowDown' && suggestionsOpen) {
+        event.preventDefault();
+        setActiveSuggestion(activeSuggestionIndex + 1);
+        return;
+      }
+      if (event.key === 'ArrowUp' && suggestionsOpen) {
+        event.preventDefault();
+        setActiveSuggestion(activeSuggestionIndex - 1);
+        return;
+      }
+      if (event.key === 'Escape' && suggestionsOpen) {
+        event.preventDefault();
+        hideComposerSuggestions();
+        return;
+      }
+      if (event.key === 'Enter' && suggestionsOpen && activeSuggestionIndex >= 0) {
+        event.preventDefault();
+        selectComposerSuggestion(visibleSuggestionNames[activeSuggestionIndex]);
+      }
+    });
+  }
+
+  window.addEventListener('pagehide', hideComposerSuggestions);
 
   // ------------------------------------------------------------------ start
 

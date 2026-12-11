@@ -53,6 +53,10 @@ That keeps the feature small: no foreign key to `list_entries`, no transfer of
 favourites when a purchase is completed, and no cascade surprises. The settings
 page is the place to remove stale favourites.
 
+The shopping composer merges favourites with purchase-history suggestions in
+the browser. The merged list is never stored: history and favourites stay the
+two separate sources of truth.
+
 ## Offline list revision
 
 `meta.list_revision` is a monotonically increasing counter for the live list. It

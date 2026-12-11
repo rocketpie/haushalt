@@ -4,7 +4,7 @@ const { formatGermanDate } = require('./util');
 
 // Bump this whenever static assets change. The versioned URL bypasses an old
 // service-worker cache even before the new worker has taken over.
-const ASSET_VERSION = '2026-12-10-5';
+const ASSET_VERSION = '2026-12-11-1';
 
 function assetUrl(src) {
   const separator = src.includes('?') ? '&' : '?';
@@ -181,8 +181,6 @@ function renderLogin({ auth = null, pendingEmail = '', ttlMinutes = 15 }) {
 function shoppingSection() {
   return `
     <section class="list-section" id="einkauf" aria-label="Einkaufsliste">
-      <datalist id="shopping-suggestions"></datalist>
-
       <div id="shopping-active" class="item-list" aria-live="polite"></div>
       <p id="shopping-empty" class="empty-state" hidden>Die Liste ist leer. Was fehlt?</p>
     </section>`;
@@ -212,10 +210,17 @@ function composer(assistant, shopping) {
   const placeholder = enabled
     ? `${noun} hinzufügen oder Assistent fragen …`
     : `${noun} hinzufügen …`;
+  const suggestionList = shopping
+    ? '<div id="composer-suggestions" class="composer-suggestions" role="listbox" hidden></div>'
+    : '';
+  const comboboxAttributes = shopping
+    ? ' role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="composer-suggestions"'
+    : '';
 
   return `
     <section class="composer" id="composer" aria-label="Neuer Eintrag">
       ${enabled ? '<div id="assistant-proposal" class="composer-proposal" aria-live="polite" hidden></div>' : ''}
+      ${suggestionList}
       <form id="composer-form" class="composer-form" data-kind="${kind}" autocomplete="off">
         ${
           enabled
@@ -226,7 +231,7 @@ function composer(assistant, shopping) {
           enabled ? ' oder Assistent fragen' : ''
         }</label>
         <input id="composer-text" name="text" type="text" maxlength="500"
-               ${shopping ? 'list="shopping-suggestions"' : ''} required
+               autocomplete="off"${comboboxAttributes} required
                placeholder="${placeholder}">
         <button type="submit" class="composer-send" id="composer-add" aria-label="${noun} hinzufügen" title="${noun} hinzufügen">${icons.plus}</button>
       </form>
@@ -268,7 +273,7 @@ function renderApp({ auth, view = 'shopping', assistant = null }) {
     auth,
     active: shopping ? 'shopping' : 'todos',
     content,
-    scripts: ['/push-client.js', '/app.js'],
+    scripts: ['/suggestions.js', '/push-client.js', '/app.js'],
   });
 }
 

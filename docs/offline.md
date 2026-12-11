@@ -14,6 +14,14 @@ Per user, in `localStorage`:
 - the last list response (`entries`, `version`, suggestions, markets, favourites),
 - a queue of pending operations.
 
+Suggestions are derived, not cached separately: the last `suggestions`
+(purchase history) and `favorites` from `/api/shopping` are merged in the
+browser when the composer ranks hints. Prefix matches come first, favourites
+before history within the same match class, otherwise the server's history
+order is kept. That keeps the popover working offline with the last known
+names, and a favourite toggle re-ranks immediately without waiting for the
+next refresh.
+
 The key includes the e-mail address, so two accounts in one browser never share
 state. Nothing is copied to the server beyond the existing list tables.
 

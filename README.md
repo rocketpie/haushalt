@@ -7,7 +7,7 @@ A small, self-hosted household secretary App
 - Artikel und Abschnitte sind frei sortierbar.
 - Offline im Supermarkt abhaken und Artikel hinzufügen.
 - Historie abgeschlossener Einkäufe mit Datum, Markt, Preis und Artikeln.
-- Autocomplete aus der Historie.
+- Autocomplete aus Historie und Favoriten.
 
 ## TODOs
 
