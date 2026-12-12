@@ -23,6 +23,7 @@ const {
 const {
   escapeHtml,
   renderAdmin,
+  renderAdminIssues,
   renderAdminSessions,
   renderApp,
   renderChanges,
@@ -34,6 +35,7 @@ const {
   renderSettings,
 } = require('./views');
 const { AssistantError, createAssistant } = require('./assistant');
+const { createLogStore } = require('./logging');
 
 const DAY_MS = 86_400_000;
 const MAX_PRICE_CENTS = 100_000_000;
@@ -366,13 +368,22 @@ function requireApiAdmin(req, res, next) {
   next();
 }
 
-function createApp({ store, config, mailer, pushService, assistant, logger = console }) {
+function createApp({
+  store,
+  config,
+  mailer,
+  pushService,
+  assistant,
+  logStore,
+  logger = console,
+}) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', config.trustProxy);
 
+  const issueLogStore = logStore || createLogStore({ dataDir: config.dataDir, logger });
   const limiter = createRateLimiter();
-  const assistantService = assistant || createAssistant({ config, store });
+  const assistantService = assistant || createAssistant({ config, store, logger });
   const assistantInfo = {
     enabled: assistantService.enabled,
     provider: assistantService.provider,
@@ -518,6 +529,12 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
     if (!req.auth.isAdmin) return res.status(403).send(renderForbidden());
     res.send(renderAdminSessions({ auth: req.auth }));
+  });
+
+  app.get('/admin/issues', (req, res) => {
+    if (!req.auth || req.auth.status !== 'authorized') return res.redirect('/login');
+    if (!req.auth.isAdmin) return res.status(403).send(renderForbidden());
+    res.send(renderAdminIssues({ auth: req.auth }));
   });
 
   app.get('/benachrichtigungen', (req, res) => {
@@ -788,43 +805,156 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     res.json({ ok: true, current });
   });
 
+  // -------------------------------------------------------------- feedback API
+
+  app.post('/api/feedback', requireApiAuth, (req, res) => {
+    const limit = limiter.hit(`feedback:${req.auth.email}`, 10, 60_000);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfter || 60));
+      return res.status(429).json({ error: 'Zu viele Rückmeldungen. Bitte kurz warten.' });
+    }
+
+    const text = truncate(req.body?.text, 5_000);
+    if (!text) return res.status(400).json({ error: 'Bitte beschreibe das Problem.' });
+
+    const path = truncate(req.body?.path, 500);
+    const requestId = truncate(req.body?.request_id, 200) || null;
+    const issueId = randomToken(12);
+
+    const event = issueLogStore.appendManual(issueId, {
+      level: 'info',
+      kind: 'feedback',
+      retention: 'manual',
+      request_id: requestId,
+      email: req.auth.email,
+      route: '/api/feedback',
+      event: 'feedback',
+      message: text,
+      data: {
+        path: path || null,
+        request_id: requestId,
+        user_agent: req.get('user-agent') || null,
+      },
+    });
+    if (!event) return res.status(500).json({ error: 'Rückmeldung konnte nicht gespeichert werden.' });
+
+    const copied = requestId ? issueLogStore.copyRollingToManual(requestId, issueId) : 0;
+    res.status(201).json({ ok: true, id: issueId, requestId, copied });
+  });
+
+  app.put(
+    '/api/feedback/:id/screenshot',
+    requireApiAuth,
+    express.raw({
+      type: ['image/png', 'image/jpeg', 'image/webp'],
+      limit: '5mb',
+    }),
+    (req, res) => {
+      const issueId = req.params.id;
+      if (!issueLogStore.readManual(issueId)) {
+        return res.status(404).json({ error: 'Rückmeldung nicht gefunden.' });
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        return res.status(400).json({ error: 'Bitte sende ein Bild (PNG, JPEG oder WebP).' });
+      }
+      if (!issueLogStore.saveManualScreenshot(issueId, req.body)) {
+        return res.status(400).json({ error: 'Ungültiges Bild. Erlaubt sind PNG, JPEG und WebP.' });
+      }
+      const issue = issueLogStore.readManual(issueId);
+      issueLogStore.appendManual(issueId, {
+        request_id: issue?.events.find((event) => event.request_id)?.request_id || null,
+        level: 'info',
+        kind: 'feedback',
+        event: 'feedback.screenshot',
+        message: 'Screenshot attached.',
+        data: { file: `${issueId}.png` },
+        screenshot: `${issueId}.png`,
+      });
+      res.json({ ok: true });
+    },
+  );
+
   // -------------------------------------------------------------- assistant API
 
   app.post('/api/assistant', requireApiAuth, async (req, res) => {
+    const requestId = randomToken(12);
+    res.setHeader('X-Request-Id', requestId);
+
     if (!assistantService.enabled) {
-      return res.status(503).json({ error: 'Der Assistent ist nicht konfiguriert.' });
+      return res
+        .status(503)
+        .json({ error: 'Der Assistent ist nicht konfiguriert.', requestId });
     }
 
     const text = truncate(req.body?.text, 500);
     if (!text) {
-      return res.status(400).json({ error: 'Bitte gib ein, was du hinzufügen möchtest.' });
+      return res
+        .status(400)
+        .json({ error: 'Bitte gib ein, was du hinzufügen möchtest.', requestId });
     }
 
     const limit = limiter.hit(`assistant:${req.auth.email}`, 20, 60_000);
     if (!limit.allowed) {
       res.setHeader('Retry-After', String(limit.retryAfter || 60));
-      return res.status(429).json({ error: 'Zu viele Anfragen. Bitte kurz warten.' });
+      return res.status(429).json({ error: 'Zu viele Anfragen. Bitte kurz warten.', requestId });
     }
+
+    const requestLog = issueLogStore.createRequestLog({
+      requestId,
+      email: req.auth.email,
+      route: '/api/assistant',
+      page: req.body?.path,
+    });
+    requestLog.start({ text });
 
     try {
       const proposal = await assistantService.propose({
         text,
         email: req.auth.email,
         page: req.body?.path,
+        log: requestLog,
       });
       // The changes page is the safety net now; the assistant writes directly
       // instead of making every proposal a confirmation dialog.
       const result = assistantService.apply({ plan: proposal, email: req.auth.email });
-      res.json({ reply: proposal.reply, proposal, ...result });
+      const response = { reply: proposal.reply, proposal, ...result };
+      requestLog.record({
+        kind: 'assistant',
+        event: 'assistant.request_completed',
+        level: 'info',
+        message: 'Assistant request completed.',
+        data: {
+          request: { text, path: req.body?.path || null },
+          response,
+        },
+      });
+      requestLog.flush();
+      res.json({ ...response, requestId });
     } catch (error) {
       const status = error instanceof AssistantError ? error.status : 502;
-      logger.warn?.(`[assistant] ${error?.detail || error?.message || 'unknown error'}`);
-      res.status(status).json({
-        error:
-          error instanceof AssistantError
-            ? error.message
-            : 'Der Assistent ist gerade nicht erreichbar.',
+      const message =
+        error instanceof AssistantError
+          ? error.message
+          : 'Der Assistent ist gerade nicht erreichbar.';
+      requestLog.record({
+        kind: 'assistant_error',
+        event: 'assistant.request_error',
+        level: 'error',
+        message: error?.message || 'unknown error',
+        data: {
+          status,
+          detail: error?.detail || null,
+          stack: error?.stack || null,
+        },
       });
+      requestLog.markFailure(error?.detail || error?.message || 'unknown error');
+      requestLog.flush();
+      logger.warn?.(`[assistant] ${error?.detail || error?.message || 'unknown error'}`, {
+        requestId,
+        email: req.auth.email,
+        route: '/api/assistant',
+      });
+      res.status(status).json({ error: message, requestId });
     }
   });
 
@@ -839,14 +969,19 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
   });
 
   app.post('/api/shopping/prepare/apply', requireApiAuth, async (req, res) => {
+    const requestId = randomToken(12);
+    res.setHeader('X-Request-Id', requestId);
+
     if (!assistantService.enabled) {
-      return res.status(503).json({ error: 'Der Assistent ist nicht konfiguriert.' });
+      return res
+        .status(503)
+        .json({ error: 'Der Assistent ist nicht konfiguriert.', requestId });
     }
 
     const limit = limiter.hit(`prepare:${req.auth.email}`, 10, 60_000);
     if (!limit.allowed) {
       res.setHeader('Retry-After', String(limit.retryAfter || 60));
-      return res.status(429).json({ error: 'Zu viele Anfragen. Bitte kurz warten.' });
+      return res.status(429).json({ error: 'Zu viele Anfragen. Bitte kurz warten.', requestId });
     }
 
     const names = (Array.isArray(req.body?.names) ? req.body.names : [])
@@ -854,22 +989,55 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
       .filter(Boolean)
       .slice(0, 100);
 
+    const requestLog = issueLogStore.createRequestLog({
+      requestId,
+      email: req.auth.email,
+      route: '/api/shopping/prepare/apply',
+    });
+    requestLog.start({ names });
+
     try {
       const { sections } = await assistantService.organizeForMarket({
         names,
         email: req.auth.email,
+        log: requestLog,
       });
       const entries = assistantService.applyMarketLayout({ sections, email: req.auth.email });
-      res.json({ ok: true, sections, entries });
+      const response = { ok: true, sections, entries };
+      requestLog.record({
+        kind: 'assistant',
+        event: 'assistant.prepare_completed',
+        level: 'info',
+        message: 'Shopping list prepared.',
+        data: { request: { names }, response },
+      });
+      requestLog.flush();
+      res.json({ ...response, requestId });
     } catch (error) {
       const status = error instanceof AssistantError ? error.status : 502;
-      logger.warn?.(`[assistant] prepare: ${error?.detail || error?.message || 'unknown error'}`);
-      res.status(status).json({
-        error:
-          error instanceof AssistantError
-            ? error.message
-            : 'Die Einkaufsliste konnte nicht sortiert werden.',
+      const message =
+        error instanceof AssistantError
+          ? error.message
+          : 'Die Einkaufsliste konnte nicht sortiert werden.';
+      requestLog.record({
+        kind: 'assistant_error',
+        event: 'assistant.prepare_error',
+        level: 'error',
+        message: error?.message || 'unknown error',
+        data: {
+          status,
+          detail: error?.detail || null,
+          stack: error?.stack || null,
+        },
       });
+      requestLog.markFailure(error?.detail || error?.message || 'unknown error');
+      requestLog.flush();
+      logger.warn?.(`[assistant] prepare: ${error?.detail || error?.message || 'unknown error'}`, {
+        requestId,
+        email: req.auth.email,
+        route: '/api/shopping/prepare/apply',
+      });
+      res.status(status).json({ error: message, requestId });
     }
   });
 
@@ -1414,6 +1582,66 @@ function createApp({ store, config, mailer, pushService, assistant, logger = con
     store.deleteLoginToken(id);
     if (current) clearSessionCookie(res, config);
     res.json({ ok: true, current });
+  });
+
+  // ------------------------------------------------------------- issues API
+
+  function rollingIssues() {
+    return issueLogStore.listRolling().map((event) => ({
+      id: event.id,
+      request_id: event.request_id,
+      created_at: event.created_at,
+      updated_at: event.created_at,
+      count: 1,
+      events: [event],
+      has_screenshot: false,
+    }));
+  }
+
+  app.get('/api/admin/issues', requireApiAdmin, (req, res) => {
+    const retention = req.query.retention === 'rolling' ? 'rolling' : 'manual';
+    res.json({
+      retention,
+      issues: retention === 'rolling' ? rollingIssues() : issueLogStore.listManual(),
+    });
+  });
+
+  app.get('/api/admin/issues/:id', requireApiAdmin, (req, res) => {
+    const retention = req.query.retention === 'rolling' ? 'rolling' : 'manual';
+    if (retention === 'rolling') {
+      const event = issueLogStore.listRolling().find((entry) => entry.id === req.params.id);
+      if (!event) return res.status(404).json({ error: 'Eintrag nicht gefunden.' });
+      return res.json({
+        retention,
+        issue: {
+          id: event.id,
+          request_id: event.request_id,
+          created_at: event.created_at,
+          updated_at: event.created_at,
+          count: 1,
+          events: [event],
+          has_screenshot: false,
+        },
+      });
+    }
+    const issue = issueLogStore.readManual(req.params.id);
+    if (!issue) return res.status(404).json({ error: 'Eintrag nicht gefunden.' });
+    res.json({ retention, issue });
+  });
+
+  app.delete('/api/admin/issues/:id', requireApiAdmin, (req, res) => {
+    if (!issueLogStore.deleteManual(req.params.id)) {
+      return res.status(404).json({ error: 'Eintrag nicht gefunden.' });
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/issues/:id/screenshot', requireApiAdmin, (req, res) => {
+    const image = issueLogStore.readManualScreenshot(req.params.id);
+    if (!image) return res.status(404).json({ error: 'Screenshot nicht gefunden.' });
+    res.setHeader('Content-Type', image.mime);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(image.buffer);
   });
 
   // ---------------------------------------------------------------- fallbacks

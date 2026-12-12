@@ -4,7 +4,7 @@ const { formatGermanDate } = require('./util');
 
 // Bump this whenever static assets change. The versioned URL bypasses an old
 // service-worker cache even before the new worker has taken over.
-const ASSET_VERSION = '2026-12-11-3';
+const ASSET_VERSION = '2026-12-12-1';
 
 function assetUrl(src) {
   const separator = src.includes('?') ? '&' : '?';
@@ -71,6 +71,10 @@ function appHeader(auth, active) {
           ${auth.isAdmin ? navLink('/admin/users', 'Admin', 'admin', icons.shield) : ''}
         </nav>
         <div class="account">
+          <button type="button" id="feedback-open" class="nav-link nav-link--icon feedback-open"
+                  aria-label="Problem melden" title="Problem melden">
+            <span class="feedback-mark" aria-hidden="true">?!</span>
+          </button>
           <a href="/einstellungen"
              class="nav-link nav-link--icon account-settings${active === 'settings' ? ' is-active' : ''}"
              aria-label="Einstellungen" title="Einstellungen"
@@ -80,9 +84,46 @@ function appHeader(auth, active) {
     </header>`;
 }
 
+function feedbackDialog() {
+  return `
+    <div id="feedback-modal" class="modal-backdrop" hidden>
+      <form id="feedback-form" class="modal modal--form feedback-dialog" role="dialog"
+            aria-modal="true" aria-labelledby="feedback-title">
+        <h2 id="feedback-title">Problem melden</h2>
+        <p>Was ist umständlich, kaputt oder soll anders funktionieren?</p>
+        <div class="modal-form">
+          <label class="field">
+            <span>Beschreibung</span>
+            <textarea id="feedback-text" name="text" rows="5" maxlength="5000" required
+                      placeholder="Was ist umständlich / Fehler / wie soll es stattdessen sein?"></textarea>
+          </label>
+          <label class="field">
+            <span>Screenshot (optional, PNG/JPEG/WebP, max. 5 MB)</span>
+            <input type="file" id="feedback-screenshot" name="screenshot"
+                   accept="image/png,image/jpeg,image/webp">
+          </label>
+          <label class="field">
+            <span>Request-ID (optional)</span>
+            <input type="text" id="feedback-request-id" name="request_id" maxlength="200"
+                   placeholder="Aus der letzten Assistant-Fehlermeldung">
+          </label>
+          <p class="muted feedback-path">Aktueller Pfad: <span id="feedback-path"></span></p>
+          <p id="feedback-status" class="notice" role="status" aria-live="polite" hidden></p>
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="feedback-cancel">Abbrechen</button>
+          <button type="submit" class="btn btn-primary" id="feedback-submit">Senden</button>
+        </div>
+      </form>
+    </div>`;
+}
+
 function layout({ title = 'Haushalt', bodyClass = '', auth = null, active = '', content, scripts = [] }) {
   const isAuthed = Boolean(auth && auth.status === 'authorized');
-  const scriptTags = scripts
+  const allScripts = isAuthed && !scripts.includes('/feedback.js')
+    ? [...scripts, '/feedback.js']
+    : scripts;
+  const scriptTags = allScripts
     .map((src) => `<script src="${escapeHtml(assetUrl(src))}" defer></script>`)
     .join('');
   return `<!doctype html>
@@ -109,6 +150,7 @@ function layout({ title = 'Haushalt', bodyClass = '', auth = null, active = '', 
     <div class="noscript-bar">Haushalt benötigt JavaScript für Anmeldung und Listen.</div>
   </noscript>
   ${content}
+  ${isAuthed ? feedbackDialog() : ''}
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>`;
@@ -408,6 +450,10 @@ function renderAdminSessions({ auth }) {
           <h1>Sitzungen & Anfragen</h1>
           <p class="muted">Alle aktiven Anmeldungen und offenen Anmeldeanfragen im Haushalt.</p>
         </div>
+        <div class="admin-nav-actions">
+          <a class="btn btn-secondary" href="/admin/users">Benutzer</a>
+          <a class="btn btn-secondary" href="/admin/issues">Meldungen</a>
+        </div>
       </section>
 
       <section class="card">
@@ -453,6 +499,48 @@ function renderAdminSessions({ auth }) {
     active: 'admin',
     content,
     scripts: ['/admin-sessions.js'],
+  });
+}
+
+function renderAdminIssues({ auth }) {
+  const content = `
+    <main class="container narrow app-main issues-main">
+      <section class="page-intro">
+        <div>
+          <p class="eyebrow">Administration</p>
+          <h1>Meldungen & Logs</h1>
+          <p class="muted">Rolling-Einträge verschwinden nach 7 Tagen. Gespeicherte Meldungen bleiben bis zum Löschen.</p>
+        </div>
+        <div class="admin-nav-actions">
+          <a class="btn btn-secondary" href="/admin/users">Benutzer</a>
+          <a class="btn btn-secondary" href="/admin/sessions">Sitzungen</a>
+        </div>
+      </section>
+
+      <div class="issue-tabs" role="tablist" aria-label="Log-Art">
+        <button type="button" class="issue-tab is-active" data-retention="manual" role="tab"
+                aria-selected="true">Zur Prüfung</button>
+        <button type="button" class="issue-tab" data-retention="rolling" role="tab"
+                aria-selected="false">Rolling (7 Tage)</button>
+      </div>
+
+      <div class="issue-layout">
+        <div id="issue-list" class="issue-list" aria-live="polite">
+          <p class="session-empty">Meldungen werden geladen …</p>
+        </div>
+        <div id="issue-detail" class="card issue-detail" aria-live="polite">
+          <p class="muted">Wähle links einen Eintrag.</p>
+        </div>
+      </div>
+    </main>`;
+
+  return layout({
+    title: 'Meldungen · Haushalt',
+    bodyClass: 'admin-page',
+    auth,
+    active: 'admin',
+    content,
+    scripts: ['/admin-issues.js'],
   });
 }
 
@@ -581,7 +669,10 @@ function renderAdmin({ auth, adminEmail = '' }) {
           <h1>Benutzer & Freigaben</h1>
           <p class="muted">Nur Adressen auf dieser Liste können sich anmelden.</p>
         </div>
-        <a class="btn btn-secondary" href="/admin/sessions">Sitzungen</a>
+        <div class="admin-nav-actions">
+          <a class="btn btn-secondary" href="/admin/sessions">Sitzungen</a>
+          <a class="btn btn-secondary" href="/admin/issues">Meldungen</a>
+        </div>
       </section>
 
       <section class="card">
@@ -675,6 +766,7 @@ module.exports = {
   renderPurchases,
   renderChanges,
   renderAdmin,
+  renderAdminIssues,
   renderAdminSessions,
   renderSettings,
   renderForbidden,

@@ -9,6 +9,7 @@ const { createMailer } = require('./mailer');
 const { createPushService } = require('./push');
 const { createReminderService } = require('./reminders');
 const { createApp } = require('./app');
+const { createLogStore, createLogger } = require('./logging');
 
 const envFile = path.join(__dirname, '..', '.env');
 if (fs.existsSync(envFile)) {
@@ -20,11 +21,8 @@ if (fs.existsSync(envFile)) {
 }
 
 const config = buildConfig(process.env);
-const logger = {
-  info: (message) => console.log(`${new Date().toISOString()} ${message}`),
-  warn: (message) => console.warn(`${new Date().toISOString()} ${message}`),
-  error: (message) => console.error(`${new Date().toISOString()} ${message}`),
-};
+const logStore = createLogStore({ dataDir: config.dataDir });
+const logger = createLogger({ logStore });
 
 const store = new Store({
   dbPath: config.dbPath,
@@ -34,7 +32,7 @@ const store = new Store({
 const mailer = createMailer(config, logger);
 const pushService = createPushService({ store, config, logger });
 const reminders = createReminderService({ store, pushService, config, logger });
-const app = createApp({ store, config, mailer, pushService, logger });
+const app = createApp({ store, config, mailer, pushService, logStore, logger });
 
 const server = app.listen(config.port, process.env.HOST || '0.0.0.0', () => {
   logger.info(`[http] Haushalt läuft auf http://localhost:${config.port}`);
@@ -43,8 +41,12 @@ const server = app.listen(config.port, process.env.HOST || '0.0.0.0', () => {
 });
 
 reminders.start();
+logStore.cleanup();
 
-const cleanup = setInterval(() => store.cleanupExpired(), 60 * 60_000);
+const cleanup = setInterval(() => {
+  store.cleanupExpired();
+  logStore.cleanup();
+}, 60 * 60_000);
 cleanup.unref?.();
 
 let shuttingDown = false;

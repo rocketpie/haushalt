@@ -1,6 +1,6 @@
 'use strict';
 
-const CACHE_NAME = 'haushalt-static-v20';
+const CACHE_NAME = 'haushalt-static-v21';
 const STATIC_ASSETS = [
   '/styles.css',
   '/suggestions.js',
@@ -12,6 +12,8 @@ const STATIC_ASSETS = [
   '/login.js',
   '/admin.js',
   '/admin-sessions.js',
+  '/admin-issues.js',
+  '/feedback.js',
   '/settings.js',
   '/manifest.webmanifest',
   '/icons/icon.svg',

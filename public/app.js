@@ -151,6 +151,13 @@
       throw new Error('Bitte melde dich erneut an.');
     }
     if (!response.ok) {
+      if (data.requestId) {
+        try {
+          sessionStorage.setItem('haushalt:lastRequestId', data.requestId);
+        } catch {
+          // Private mode may disable storage; the feedback form stays optional.
+        }
+      }
       const error = new Error(data.error || 'Die Anfrage ist fehlgeschlagen.');
       error.status = response.status;
       error.data = data;

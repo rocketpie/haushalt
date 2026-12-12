@@ -10,6 +10,7 @@ const {
   sha256,
   truncate,
 } = require('./util');
+const { headersToObject, redactSensitive } = require('./logging');
 
 const PROVIDERS = new Set(['mock', 'openai', 'none']);
 const MAX_SHOPPING = 12;
@@ -284,29 +285,56 @@ function toolError(message) {
   return JSON.stringify({ error: message });
 }
 
-function runTool(toolName, rawArguments, { store, email, today } = {}) {
-  if (toolName !== 'query_shopping_history') {
-    return toolError('Unknown tool.');
+function runTool(toolName, rawArguments, { store, email, today, log } = {}) {
+  const startedAt = Date.now();
+  const parsedArguments = parseToolArguments(rawArguments);
+
+  function finish(result, errorMessage = null) {
+    if (log?.record) {
+      log.record({
+        kind: errorMessage ? 'assistant_error' : 'assistant',
+        event: errorMessage ? 'assistant.tool_error' : 'assistant.tool_call',
+        level: errorMessage ? 'error' : 'info',
+        message: errorMessage ? `Tool error: ${errorMessage}` : `Tool call: ${toolName}`,
+        data: {
+          name: toolName,
+          raw_arguments: rawArguments,
+          parsed_arguments: parsedArguments,
+          result,
+          duration_ms: Date.now() - startedAt,
+          error: errorMessage,
+        },
+      });
+      if (errorMessage) log.markFailure?.(`tool: ${errorMessage}`);
+    }
+    return result;
   }
 
-  const args = parseToolArguments(rawArguments);
-  if (!args) return toolError('Invalid arguments: JSON object expected.');
+  function fail(message) {
+    return finish(toolError(message), message);
+  }
 
-  const unknownArguments = Object.keys(args).filter((key) => key !== 'name');
+  if (toolName !== 'query_shopping_history') {
+    return fail('Unknown tool.');
+  }
+
+  if (!parsedArguments) return fail('Invalid arguments: JSON object expected.');
+
+  const unknownArguments = Object.keys(parsedArguments).filter((key) => key !== 'name');
   if (unknownArguments.length > 0) {
-    return toolError(`Unknown arguments: ${unknownArguments.join(', ')}.`);
+    return fail(`Unknown arguments: ${unknownArguments.join(', ')}.`);
   }
 
   let filter = '';
-  if (args.name !== undefined && args.name !== null) {
-    if (typeof args.name !== 'string') {
-      return toolError('The "name" argument must be a string.');
+  if (parsedArguments.name !== undefined && parsedArguments.name !== null) {
+    if (typeof parsedArguments.name !== 'string') {
+      return fail('The "name" argument must be a string.');
     }
-    filter = truncate(normalizeName(args.name), TOOL_NAME_MAX);
+    filter = truncate(normalizeName(parsedArguments.name), TOOL_NAME_MAX);
   }
 
   if (typeof store?.queryShoppingHistory !== 'function') {
-    return toolError('Purchase history is not available.');
+    return fail('Purchase history is not available.');
   }
 
   let history;
@@ -318,7 +346,7 @@ function runTool(toolName, rawArguments, { store, email, today } = {}) {
       ...(filter ? { name: filter } : {}),
     });
   } catch {
-    return toolError('Purchase history could not be read.');
+    return fail('Purchase history could not be read.');
   }
 
   const filterKey = keyOf(filter);
@@ -330,63 +358,75 @@ function runTool(toolName, rawArguments, { store, email, today } = {}) {
     (row) => row?.name && matches(row.name),
   );
 
-  return JSON.stringify({
-    filter: filter || null,
-    stats: allStats.slice(0, TOOL_HISTORY_RESULT_LIMIT).map((row) => ({
-      name: truncate(row.name, 120),
-      purchase_count: row.purchase_count ?? 0,
-      total_quantity: row.total_quantity ?? 0,
-      last_quantity: row.last_quantity ?? 1,
-      first_purchased_on: row.first_purchased_on || null,
-      last_purchased_on: row.last_purchased_on || null,
-      days_since_last: row.days_since_last ?? null,
-    })),
-    recent: allRecent.slice(0, TOOL_HISTORY_RESULT_LIMIT).map((row) => ({
-      name: truncate(row.name, 120),
-      purchased_on: row.purchased_on || null,
-      market: truncate(row.market || '', 120) || null,
-      quantity: row.quantity ?? 1,
-    })),
-    truncated:
-      allStats.length > TOOL_HISTORY_RESULT_LIMIT ||
-      allRecent.length > TOOL_HISTORY_RESULT_LIMIT,
+  return finish(
+    JSON.stringify({
+      filter: filter || null,
+      stats: allStats.slice(0, TOOL_HISTORY_RESULT_LIMIT).map((row) => ({
+        name: truncate(row.name, 120),
+        purchase_count: row.purchase_count ?? 0,
+        total_quantity: row.total_quantity ?? 0,
+        last_quantity: row.last_quantity ?? 1,
+        first_purchased_on: row.first_purchased_on || null,
+        last_purchased_on: row.last_purchased_on || null,
+        days_since_last: row.days_since_last ?? null,
+      })),
+      recent: allRecent.slice(0, TOOL_HISTORY_RESULT_LIMIT).map((row) => ({
+        name: truncate(row.name, 120),
+        purchased_on: row.purchased_on || null,
+        market: truncate(row.market || '', 120) || null,
+        quantity: row.quantity ?? 1,
+      })),
+      truncated:
+        allStats.length > TOOL_HISTORY_RESULT_LIMIT ||
+        allRecent.length > TOOL_HISTORY_RESULT_LIMIT,
+    }),
+  );
+}
+
+function logParseError(log, event, message, text) {
+  if (!log?.record) return;
+  log.record({
+    kind: 'assistant_error',
+    event,
+    level: 'error',
+    message,
+    data: { raw: String(text || '') },
+  });
+  log.markFailure?.(event);
+}
+
+function parseJsonObject(text, message, { log = null, event = 'assistant.parse_error' } = {}) {
+  const raw = String(text || '')
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start < 0 || end <= start) {
+    logParseError(log, event, message, text);
+    throw new AssistantError(message);
+  }
+  try {
+    return JSON.parse(raw.slice(start, end + 1));
+  } catch {
+    logParseError(log, event, message, text);
+    throw new AssistantError(message);
+  }
+}
+
+function parsePlan(text, log) {
+  return parseJsonObject(text, 'Der Assistent hat keine gültige Antwort geliefert.', {
+    log,
+    event: 'assistant.parse_error',
   });
 }
 
-function parsePlan(text) {
-  const raw = String(text || '')
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/```$/i, '')
-    .trim();
-  const start = raw.indexOf('{');
-  const end = raw.lastIndexOf('}');
-  if (start < 0 || end <= start) {
-    throw new AssistantError('Der Assistent hat keine gültige Antwort geliefert.');
-  }
-  try {
-    return JSON.parse(raw.slice(start, end + 1));
-  } catch {
-    throw new AssistantError('Der Assistent hat keine gültige Antwort geliefert.');
-  }
-}
-
-function parseSections(text) {
-  const raw = String(text || '')
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/```$/i, '')
-    .trim();
-  const start = raw.indexOf('{');
-  const end = raw.lastIndexOf('}');
-  if (start < 0 || end <= start) {
-    throw new AssistantError('Der Assistent hat keine gültige Sortierung geliefert.');
-  }
-  try {
-    return JSON.parse(raw.slice(start, end + 1));
-  } catch {
-    throw new AssistantError('Der Assistent hat keine gültige Sortierung geliefert.');
-  }
+function parseSections(text, log) {
+  return parseJsonObject(text, 'Der Assistent hat keine gültige Sortierung geliefert.', {
+    log,
+    event: 'assistant.sections_parse_error',
+  });
 }
 
 function mockSections(items) {
@@ -676,6 +716,25 @@ function toolSupportError(detail, model) {
   );
 }
 
+function requestHost(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return null;
+  }
+}
+
+async function readResponseText(response) {
+  if (typeof response?.text === 'function') {
+    return response.text().catch(() => '');
+  }
+  if (typeof response?.json === 'function') {
+    const data = await response.json().catch(() => null);
+    return data === null ? '' : JSON.stringify(data);
+  }
+  return '';
+}
+
 async function callChat({
   messages,
   settings,
@@ -684,6 +743,8 @@ async function callChat({
   fetchImpl,
   jsonMode = true,
   tools = null,
+  log = null,
+  phase = 'plan',
 }) {
   const url = chatCompletionsUrl(settings.baseUrl);
   if (!url) {
@@ -704,16 +765,74 @@ async function callChat({
     'user-agent': 'haushalt/1.0',
     'x-opencode-session': `haushalt-${sha256(email).slice(0, 16)}-${today}`,
   };
+  const redactedHeaders = redactSensitive(headersToObject(headers));
+  let attempt = 0;
 
-  async function send(body) {
+  async function send(body, retryReason = null) {
+    attempt += 1;
+    const attemptNumber = attempt;
+    const startedAt = Date.now();
     try {
-      return await fetchImpl(url, {
+      const response = await fetchImpl(url, {
         method: 'POST',
         headers,
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(settings.timeoutMs),
       });
+      // Read the body as text first: a broken JSON response is exactly what we
+      // need to see when diagnosing a gateway or prompt change.
+      const responseText = await readResponseText(response);
+      let data = null;
+      try {
+        data = responseText ? JSON.parse(responseText) : null;
+      } catch {
+        data = null;
+      }
+      const toolCalls = Array.isArray(data?.choices?.[0]?.message?.tool_calls)
+        ? data.choices[0].message.tool_calls
+        : [];
+      log?.record?.({
+        kind: 'assistant',
+        event: 'assistant.chat_attempt',
+        level: response.ok ? 'info' : 'warn',
+        message: `Assistant ${phase} attempt ${attemptNumber} returned HTTP ${response.status}.`,
+        data: {
+          phase,
+          attempt: attemptNumber,
+          model: settings.model,
+          url_host: requestHost(url),
+          headers: redactedHeaders,
+          request: body,
+          status: response.status ?? null,
+          response_headers: redactSensitive(headersToObject(response.headers)),
+          response_body: responseText,
+          duration_ms: Date.now() - startedAt,
+          tool_calls: toolCalls,
+          error: response.ok ? null : `HTTP ${response.status}`,
+          retry_reason: retryReason,
+        },
+      });
+      return { response, responseText, data, toolCalls };
     } catch (error) {
+      log?.record?.({
+        kind: 'assistant_error',
+        event: 'assistant.chat_error',
+        level: 'error',
+        message: `Assistant ${phase} attempt ${attemptNumber} failed.`,
+        data: {
+          phase,
+          attempt: attemptNumber,
+          model: settings.model,
+          url_host: requestHost(url),
+          headers: redactedHeaders,
+          request: body,
+          duration_ms: Date.now() - startedAt,
+          error: error?.message || String(error),
+          stack: error?.stack || null,
+          retry_reason: retryReason,
+        },
+      });
+      log?.markFailure?.('assistant_call_failed');
       throw new AssistantError('Der Assistent hat zu lange gebraucht.', {
         status: 504,
         detail: error?.message || 'request failed',
@@ -721,31 +840,43 @@ async function callChat({
     }
   }
 
-  let response = await send(payload);
-  let errorDetail = '';
+  let result = await send(payload);
+  let response = result.response;
+  let errorDetail = response.status === 400 ? result.responseText : '';
   // Compatible gateways differ on response_format and the token field name.
   // Retry once with the parameter they are most likely to accept. Tools are
   // required for the assistant, so a gateway or model that rejects them is a
   // configuration error rather than a reason to fall back to another prompt.
   if (response.status === 400) {
-    errorDetail = await response.text().catch(() => '');
     const fallback = { ...payload };
-    let retry = false;
+    let retryReason = null;
     if (/max_tokens|max_completion_tokens/i.test(errorDetail) && payload.max_tokens !== undefined) {
       delete fallback.max_tokens;
       fallback.max_completion_tokens = 800;
-      retry = true;
+      retryReason = 'gateway rejected max_tokens';
     } else if (payload.tools) {
+      log?.markFailure?.('tools_rejected');
       throw toolSupportError(errorDetail, settings.model);
     } else if (payload.response_format) {
       delete fallback.response_format;
-      retry = true;
+      retryReason = 'gateway rejected response_format';
     }
-    if (retry) {
-      response = await send(fallback);
+    if (retryReason) {
+      log?.record?.({
+        kind: 'assistant',
+        event: 'assistant.retry',
+        level: 'warn',
+        message: `Retrying assistant ${phase} call: ${retryReason}.`,
+        data: { phase, attempt: attempt + 1, reason: retryReason },
+      });
+      result = await send(fallback, retryReason);
+      response = result.response;
       if (response.status === 400) {
-        errorDetail = await response.text().catch(() => '');
-        if (fallback.tools) throw toolSupportError(errorDetail, settings.model);
+        errorDetail = result.responseText;
+        if (fallback.tools) {
+          log?.markFailure?.('tools_rejected');
+          throw toolSupportError(errorDetail, settings.model);
+        }
       } else {
         errorDetail = '';
       }
@@ -753,14 +884,15 @@ async function callChat({
   }
 
   if (!response.ok) {
-    if (!errorDetail) errorDetail = await response.text().catch(() => '');
+    if (!errorDetail) errorDetail = result.responseText;
+    log?.markFailure?.(`http_${response.status}`);
     throw new AssistantError('Der Assistent ist gerade nicht erreichbar.', {
       status: 502,
       detail: `HTTP ${response.status}: ${truncate(errorDetail, 300)}`,
     });
   }
 
-  const data = await response.json().catch(() => null);
+  const data = result.data;
   const message = data?.choices?.[0]?.message;
   let content = message?.content;
   if (Array.isArray(content)) {
@@ -768,12 +900,21 @@ async function callChat({
   }
   const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
   if (typeof content !== 'string' && toolCalls.length === 0) {
+    log?.markFailure?.('empty_assistant_response');
     throw new AssistantError('Der Assistent hat keine Antwort geliefert.');
   }
   return { content: typeof content === 'string' ? content : '', toolCalls };
 }
 
-async function callOpenAIWithTools({ text, context, settings, email, fetchImpl, store }) {
+async function callOpenAIWithTools({
+  text,
+  context,
+  settings,
+  email,
+  fetchImpl,
+  store,
+  log = null,
+}) {
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
     { role: 'user', content: `${formatContext(context)}\n\nAnfrage: ${text}` },
@@ -786,8 +927,10 @@ async function callOpenAIWithTools({ text, context, settings, email, fetchImpl, 
     fetchImpl,
     jsonMode: false,
     tools: TOOL_DEFINITIONS,
+    log,
+    phase: 'plan',
   });
-  if (first.toolCalls.length === 0) return parsePlan(first.content);
+  if (first.toolCalls.length === 0) return parsePlan(first.content, log);
 
   const toolMessages = first.toolCalls.map((toolCall, index) => ({
     role: 'tool',
@@ -796,6 +939,7 @@ async function callOpenAIWithTools({ text, context, settings, email, fetchImpl, 
       store,
       email,
       today: context.today,
+      log,
     }),
   }));
   const second = await callChat({
@@ -809,11 +953,13 @@ async function callOpenAIWithTools({ text, context, settings, email, fetchImpl, 
     today: context.today,
     fetchImpl,
     jsonMode: true,
+    log,
+    phase: 'plan_followup',
   });
-  return parsePlan(second.content);
+  return parsePlan(second.content, log);
 }
 
-async function callOpenAISections({ items, settings, email, today, fetchImpl }) {
+async function callOpenAISections({ items, settings, email, today, fetchImpl, log = null }) {
   const response = await callChat({
     messages: [
       { role: 'system', content: ORGANIZE_PROMPT },
@@ -823,8 +969,10 @@ async function callOpenAISections({ items, settings, email, today, fetchImpl }) 
     email,
     today,
     fetchImpl,
+    log,
+    phase: 'organize',
   });
-  return parseSections(response.content);
+  return parseSections(response.content, log);
 }
 
 function createAssistant({
@@ -846,7 +994,7 @@ function createAssistant({
     provider === 'mock' ||
     (provider === 'openai' &&
       Boolean(settings.baseUrl && settings.apiKey && settings.model));
-  async function propose({ text, email, page = null }) {
+  async function propose({ text, email, page = null, log = null }) {
     if (!enabled) {
       throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
     }
@@ -862,6 +1010,7 @@ function createAssistant({
             email,
             fetchImpl,
             store,
+            log,
           });
     return { ...normalizePlan(raw, context), provider };
   }
@@ -917,7 +1066,7 @@ function createAssistant({
       .slice(0, 12);
   }
 
-  async function organizeForMarket({ names = [], email }) {
+  async function organizeForMarket({ names = [], email, log = null }) {
     if (!enabled) {
       throw new AssistantError('Der Assistent ist nicht konfiguriert.', { status: 503 });
     }
@@ -949,6 +1098,7 @@ function createAssistant({
             email,
             today: context.today,
             fetchImpl,
+            log,
           });
     return { sections: normalizeSections(raw.sections || raw, items) };
   }

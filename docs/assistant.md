@@ -68,3 +68,10 @@ still returns German supermarket section names.
 
 A test against the real gateway is still missing; in particular `tool_choice`
 and parallel tool calls should be observed there. See `TODO.md`.
+
+## Diagnostics
+
+Every assistant request carries a `requestId` and logs each model attempt with
+its full request and response. Failed requests are retained until an admin
+deletes them. See [logging.md](logging.md) for the file layout, event schema,
+privacy rules and admin review flow.
