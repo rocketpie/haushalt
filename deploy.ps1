@@ -4,14 +4,16 @@
     Thin wrapper around ci/deploy.ps1.
 
 .DESCRIPTION
-    Keeps the familiar ./deploy.ps1 entry point while the actual test, build and
+    Keeps the familiar ./deploy.ps1 entry point while the actual prepare, pack and
     publish logic lives in ci/. Parameters are passed through unchanged, for
     example:
 
       ./deploy.ps1 -EnvironmentOnly
       ./deploy.ps1 -SkipHealthCheck
 
-    Hostname and deploy user are read from ~/.homelab/website.json.
+    Hostname and deploy user are read from ~/.homelab/website.json. The backup,
+    build, test, pack, deploy and restore flow is described in
+    docs/ci-pipeline-backup-and-restore.md.
 #>
 [CmdletBinding()]
 param(
@@ -22,7 +24,6 @@ param(
     [string]$HealthUrl = 'https://haushalt.co3d.eu/healthz',
     [int]$HealthTimeoutSeconds = 180,
     [switch]$EnvironmentOnly,
-    [switch]$SkipTests,
     [switch]$SkipHealthCheck,
     [switch]$AllowNoMail,
     [switch]$NoCache

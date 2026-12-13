@@ -8,8 +8,10 @@
 
 # Documentation
 - document intent, decisions, reasoning or tradeoffs, not what the code does.
+- never document twice. Put it in docs/ and only refer to it from everywhere else.
 - when placing documentation: 
   why or when would a user need this info? 
   where would he look for it? put it there.
-- never document twice. Put it in docs/ and only refer to it from everywhere else.
 
+# Tool Use
+- Use git in read-only mode, never stash, stage, unstage, branch, merge, commit or revert anything. 

@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Runs the test suite, optionally followed by a build.
+    Runs the Node test suite.
 
 .DESCRIPTION
     The SQLite compatibility test reads ci/test.sqlite when it exists. The file
@@ -9,26 +9,18 @@
     production snapshot there without risking the original. Without the file the
     test falls back to test/fixtures/v3.sql.
 
-    Build artifacts are written to .build/ by ci/build.ps1.
-
-.PARAMETER Build
-    Run ci/build.ps1 after a successful test run.
+    ci/build.ps1 calls this script before preparing the source unless -SkipTests
+    is used. This script never builds or packs.
 
 .PARAMETER SkipNpmInstall
     Skip npm ci even when node_modules is missing. Useful for offline runs.
 
 .EXAMPLE
     ./ci/test.ps1
-
-.EXAMPLE
-    ./ci/test.ps1 -Build
 #>
 [CmdletBinding()]
 param(
-    [switch]$Build,
-    [switch]$SkipNpmInstall,
-    [string]$Platform = 'linux/amd64',
-    [switch]$NoCache
+    [switch]$SkipNpmInstall
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,11 +38,6 @@ try {
     Write-Host 'running tests'
     & npm test
     if ($LASTEXITCODE -ne 0) { throw "npm test failed (exit $LASTEXITCODE)" }
-
-    if ($Build) {
-        & (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -NoCache:$NoCache
-        if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
-    }
 } finally {
     Pop-Location
 }

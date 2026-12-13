@@ -15,6 +15,11 @@
     WAL (haushalt.sqlite-wal) are not included. Stop the app or checkpoint on
     the host if the backup must contain the very latest writes.
 
+    Sidecar files (-wal, -shm) are not pulled. If they appear next to a local
+    backup, SQLite created them when that file was opened; they are not part of
+    the snapshot. A -wal without its exact main file is useless, and -shm is
+    only shared-memory state. See docs/ci-pipeline-backup-and-restore.md.
+
     The host and backup user are read from ~/.homelab/website.json:
 
     {

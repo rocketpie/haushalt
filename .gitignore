@@ -10,3 +10,5 @@ coverage/
 .build/
 .backup/
 ci/test.sqlite*
+ci/deploy.sqlite*
+src/seed.sql

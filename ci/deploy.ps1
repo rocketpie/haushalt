@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Tests, builds and publishes the Haushalt website.
+    Reuses or builds the Haushalt image and publishes it.
 
 .DESCRIPTION
     Publishes to the website contract:
@@ -17,9 +17,20 @@
     container with Compose env_file. Secrets are never put in the image or
     website.json.
 
-    ci/test.ps1 runs before the build. Use -SkipTests only for a deliberate
-    retry of an already tested revision. With -EnvironmentOnly the script
-    updates only website.json/environment.env and reuses the recorded image.
+    A pack is reused when .build/version.txt is the version before the one in
+    ci/version.txt and the archive, checksum and revision files are present.
+    Otherwise ci/pack.ps1 runs. The source must already have been prepared by
+    ci/build.ps1 in the dev container. -NoCache forces a re-pack. With
+    -EnvironmentOnly the script updates only website.json/environment.env and
+    reuses the recorded image.
+
+    When the prepared build includes a database seed (.build/seed.txt), the app
+    applies it once on startup, replacing the live database after writing a
+    pre-seed backup to DATA_DIR/backups/. The local ci/deploy.sqlite is removed
+    after a successful deploy.
+
+    The backup, build, test, pack, deploy and restore flow is described in
+    docs/ci-pipeline-backup-and-restore.md.
 
     Hostname and deploy user come from ~/.homelab/website.json; the user is
     also the key name, so the key is read from ~/.ssh/<deploy-user>.
@@ -43,6 +54,9 @@
 .PARAMETER HealthTimeoutSeconds
     How long to wait for the new revision/environment to become healthy.
 
+.PARAMETER NoCache
+    Force ci/pack.ps1 with --no-cache instead of reusing the current pack.
+
 .EXAMPLE
     ./deploy.ps1
 
@@ -61,7 +75,6 @@ param(
     [string]$HealthUrl = 'https://haushalt.co3d.eu/healthz',
     [int]$HealthTimeoutSeconds = 180,
     [switch]$EnvironmentOnly,
-    [switch]$SkipTests,
     [switch]$SkipHealthCheck,
     [switch]$AllowNoMail,
     [switch]$NoCache
@@ -79,15 +92,40 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Service = 'haushalt'
 $Image = "homelab/${Service}:latest"
 $BuildDirectory = Join-Path $Root '.build'
+$SeedSource = Join-Path $Root 'ci/deploy.sqlite'
+$SeedMarker = Join-Path $BuildDirectory 'seed.txt'
+$archive = Join-Path $BuildDirectory "$Service.tar.zst"
+$checksum = "$archive.sha256"
+$revisionFile = Join-Path $BuildDirectory 'revision.txt'
+$packedVersionFile = Join-Path $BuildDirectory 'version.txt'
+$preparedVersionFile = Join-Path $BuildDirectory 'prepared-version.txt'
+$versionFilePath = Join-Path $Root 'ci/version.txt'
 if (-not $ManifestPath) { $ManifestPath = Join-Path $Root 'website.json' }
 
-$requiredTools = @('rsync', 'ssh')
-if (-not $EnvironmentOnly) { $requiredTools += 'docker', 'zstd' }
-foreach ($tool in $requiredTools) {
-    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        throw "$tool not found on PATH"
-    }
+$localSeed = Test-Path -LiteralPath $SeedSource -PathType Leaf
+$seedPrepared = Test-Path -LiteralPath $SeedMarker -PathType Leaf
+
+$nextVersion = ''
+if (Test-Path -LiteralPath $versionFilePath -PathType Leaf) {
+    $nextVersion = ([System.IO.File]::ReadAllText($versionFilePath)).Trim()
 }
+$packedVersion = ''
+if (Test-Path -LiteralPath $packedVersionFile -PathType Leaf) {
+    $packedVersion = ([System.IO.File]::ReadAllText($packedVersionFile)).Trim()
+}
+$packIsCurrent = $false
+if (-not $NoCache -and $packedVersion -match '^(\d+)\.(\d+)\.(\d+)$') {
+    $versionParts = $packedVersion.Split('.')
+    $expectedNextVersion = '{0}.{1}.{2}' -f $versionParts[0], $versionParts[1], ([int]$versionParts[2] + 1)
+    $packIsCurrent = (
+        $expectedNextVersion -eq $nextVersion -and
+        (Test-Path -LiteralPath $archive -PathType Leaf) -and
+        (Test-Path -LiteralPath $checksum -PathType Leaf) -and
+        (Test-Path -LiteralPath $revisionFile -PathType Leaf)
+    )
+}
+$packNeeded = -not $EnvironmentOnly -and -not $packIsCurrent
+
 if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
     throw "no website manifest at '$ManifestPath'"
 }
@@ -110,8 +148,51 @@ Create it with mode 600, for example:
 }
 "@
 }
-if (-not $EnvironmentOnly -and -not (Test-Path -LiteralPath (Join-Path $Root 'Dockerfile') -PathType Leaf)) {
-    throw "Dockerfile not found in '$Root'"
+
+if (-not $EnvironmentOnly -and $localSeed -and -not $seedPrepared) {
+    throw "ci/deploy.sqlite exists but the build has no prepared seed; run ci/build.ps1 in the dev container first"
+}
+
+if ($packNeeded) {
+    if (-not (Test-Path -LiteralPath $preparedVersionFile -PathType Leaf)) {
+        throw "no prepared build at '$preparedVersionFile'; run ci/build.ps1 in the dev container first"
+    }
+    $preparedVersion = ([System.IO.File]::ReadAllText($preparedVersionFile)).Trim()
+    if ($preparedVersion -ne $nextVersion) {
+        throw "prepared version '$preparedVersion' does not match ci/version.txt '$nextVersion'; rerun ci/build.ps1"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $Root 'Dockerfile') -PathType Leaf)) {
+        throw "Dockerfile not found in '$Root'"
+    }
+}
+
+$requiredTools = @('rsync', 'ssh')
+foreach ($tool in $requiredTools) {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+        throw "$tool not found on PATH"
+    }
+}
+if ($packNeeded) {
+    foreach ($tool in @('docker', 'zstd')) {
+        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+            throw "$tool not found on PATH; pack is needed. Run ci/pack.ps1 on the host or pass -EnvironmentOnly."
+        }
+    }
+}
+
+$seedIncluded = $false
+if ($EnvironmentOnly) {
+    if ($localSeed) {
+        Write-Warning "ci/deploy.sqlite is ignored with -EnvironmentOnly; run a normal deploy to restore it."
+    }
+} elseif ($seedPrepared) {
+    $seedIncluded = $true
+    if ($localSeed) {
+        $seedMiB = [Math]::Round((Get-Item -LiteralPath $SeedSource).Length / 1MB, 1)
+        Write-Warning "ci/deploy.sqlite found ($seedMiB MiB): the packed image contains a database seed and this deploy will overwrite the production database. A pre-seed backup is created on the host."
+    } else {
+        Write-Warning "the prepared build contains a database seed: this deploy will overwrite the production database. A pre-seed backup is created on the host."
+    }
 }
 
 function Get-Optional($Object, [string]$Name) {
@@ -343,9 +424,6 @@ $markerArg = $marker -replace '\\', '/'
 $manifestArg = $resolvedManifest -replace '\\', '/'
 
 $revision = ''
-$archive = Join-Path $BuildDirectory "$Service.tar.zst"
-$checksum = "$archive.sha256"
-$revisionFile = Join-Path $BuildDirectory 'revision.txt'
 $archiveArg = $archive -replace '\\', '/'
 $checksumArg = $checksum -replace '\\', '/'
 
@@ -358,25 +436,30 @@ New-Item -ItemType Directory -Path $temp -Force | Out-Null
 Restrict-FileToOwner $environmentFile
 
 try {
+    if ($packNeeded) {
+        Write-Host "pack is not current (packed '$packedVersion', next '$nextVersion'); running ci/pack.ps1"
+        & (Join-Path $PSScriptRoot 'pack.ps1') -Platform $Platform -NoCache:$NoCache
+        if ($LASTEXITCODE -ne 0) { throw "pack failed (exit $LASTEXITCODE)" }
+    } elseif (-not $EnvironmentOnly) {
+        $packedRevision = ([System.IO.File]::ReadAllText($revisionFile)).Trim()
+        Write-Host "using existing pack: version '$packedVersion' (revision '$packedRevision')"
+    }
+
     if (-not $EnvironmentOnly) {
-        if (-not $SkipTests) {
-            Write-Host 'running ci/test.ps1'
-            & (Join-Path $PSScriptRoot 'test.ps1')
-            if ($LASTEXITCODE -ne 0) { throw "tests failed (exit $LASTEXITCODE)" }
-        }
-
-        Write-Host 'running ci/build.ps1'
-        & (Join-Path $PSScriptRoot 'build.ps1') -Platform $Platform -NoCache:$NoCache
-        if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
-
         if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) {
-            throw "build artifact missing: $archive"
+            throw "pack artifact missing: $archive"
         }
         if (-not (Test-Path -LiteralPath $checksum -PathType Leaf)) {
-            throw "build checksum missing: $checksum"
+            throw "pack checksum missing: $checksum"
+        }
+        if (-not (Test-Path -LiteralPath $packedVersionFile -PathType Leaf)) {
+            throw "pack version missing: $packedVersionFile"
+        }
+        if ($seedIncluded -and -not (Test-Path -LiteralPath $SeedMarker -PathType Leaf)) {
+            throw "pack did not record the database seed: $SeedMarker"
         }
         $revision = ([System.IO.File]::ReadAllText($revisionFile)).Trim()
-        if (-not $revision) { throw "build revision missing: $revisionFile" }
+        if (-not $revision) { throw "pack revision missing: $revisionFile" }
     }
 
     $remoteHost = (($Remote -split '@')[-1]) -replace ':\d+$', ''
@@ -450,6 +533,20 @@ try {
         Write-Host "${Service}: healthy at $HealthUrl (revision '$healthRevision', mail '$mailConfigured')"
     } else {
         Write-Warning 'health check skipped; the new revision and mail configuration were not verified'
+    }
+
+    if ($seedIncluded) {
+        if ($localSeed) {
+            try {
+                Remove-Item -LiteralPath $SeedSource -Force -ErrorAction Stop
+                Write-Host "removed local database seed: $SeedSource"
+            } catch {
+                Write-Warning "could not remove local database seed '$SeedSource': $($_.Exception.Message)"
+            }
+        }
+        # Mark the build's seed as consumed so later deploys of the same image
+        # do not warn about a restore that already happened.
+        Remove-Item -LiteralPath $SeedMarker -Force -ErrorAction SilentlyContinue
     }
 
     Write-Host "$Service published: $Image"

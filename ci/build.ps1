@@ -1,42 +1,39 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds the container image and writes the deploy artifacts to .build/.
+    Runs the tests and prepares the source for ci/pack.ps1.
 
 .DESCRIPTION
-    Produces the image archive that ci/deploy.ps1 uploads:
+    This script belongs in the dev container, which has npm but no docker or
+    deploy key. It does not build or pack the image.
 
-      .build/haushalt.tar.zst
-      .build/haushalt.tar.zst.sha256
-      .build/revision.txt
+    It writes:
 
-    The application version comes from ci/version.txt. Each successful build
-    uses the version currently in that file and then increments its patch part,
-    so the file always points at the next build.
+      .build/prepared-version.txt   version validated for the next pack
+      .build/seed.txt               seed SQL hash, only when prepared
+      src/seed.sql                  generated seed, only when prepared
 
-    The image is also loaded into the local Docker daemon so the deploy stream
-    can verify that the labels match the website contract.
+    ci/pack.ps1 on the host requires these files. A new build also removes the
+    previous packed archive, so a build always leads to a new pack even when
+    ci/version.txt happens to be unchanged.
 
-.PARAMETER Platform
-    Build platform for the image archive.
+    When ci/deploy.sqlite exists, it is exported to src/seed.sql. See
+    docs/ci-pipeline-backup-and-restore.md.
 
 .PARAMETER BuildDirectory
     Output directory. Default: .build next to the repository root.
 
-.PARAMETER NoCache
-    Pass --no-cache to docker buildx.
+.PARAMETER SkipTests
+    Skip ci/test.ps1. Use only for a deliberate retry of an already tested
+    revision.
 
 .EXAMPLE
     ./ci/build.ps1
-
-.EXAMPLE
-    ./ci/build.ps1 -NoCache
 #>
 [CmdletBinding()]
 param(
-    [string]$Platform = 'linux/amd64',
     [string]$BuildDirectory = '',
-    [switch]$NoCache
+    [switch]$SkipTests
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,15 +44,12 @@ if (-not $BuildDirectory) { $BuildDirectory = Join-Path $Root '.build' }
 $BuildDirectory = [System.IO.Path]::GetFullPath($BuildDirectory)
 
 $Service = 'haushalt'
-$Image = "homelab/${Service}:latest"
+$SeedSource = Join-Path $Root 'ci/deploy.sqlite'
+$SeedTarget = Join-Path $Root 'src/seed.sql'
+$versionFilePath = Join-Path $Root 'ci/version.txt'
 
-foreach ($tool in @('docker', 'zstd')) {
-    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        throw "$tool not found on PATH"
-    }
-}
-if (-not (Test-Path -LiteralPath (Join-Path $Root 'Dockerfile') -PathType Leaf)) {
-    throw "Dockerfile not found in '$Root'"
+if (-not $SkipTests -and -not (Get-Command npm -ErrorAction SilentlyContinue)) {
+    throw "npm not found on PATH"
 }
 
 New-Item -ItemType Directory -Path $BuildDirectory -Force | Out-Null
@@ -63,21 +57,17 @@ $archive = Join-Path $BuildDirectory "$Service.tar.zst"
 $checksum = "$archive.sha256"
 $rawTar = Join-Path $BuildDirectory "$Service.tar"
 $revisionFile = Join-Path $BuildDirectory 'revision.txt'
-foreach ($file in @($archive, $checksum, $rawTar, $revisionFile)) {
+$packedVersionFile = Join-Path $BuildDirectory 'version.txt'
+$preparedVersionFile = Join-Path $BuildDirectory 'prepared-version.txt'
+$seedMarker = Join-Path $BuildDirectory 'seed.txt'
+
+# A new build invalidates any previous pack. Deploy must pack again even when
+# ci/version.txt is unchanged.
+foreach ($file in @($archive, $checksum, $rawTar, $revisionFile, $packedVersionFile, $preparedVersionFile, $seedMarker)) {
     Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
 }
+Remove-Item -LiteralPath $SeedTarget -Force -ErrorAction SilentlyContinue
 
-$revision = [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff')
-$git = Get-Command git -ErrorAction SilentlyContinue
-if ($git) {
-    $commit = @(& git -C $Root rev-parse --short HEAD 2>$null)
-    $shortCommit = if ($commit.Count -gt 0) { "$($commit[0])".Trim() } else { '' }
-    if ($LASTEXITCODE -eq 0 -and $shortCommit) {
-        $revision = "$revision-$shortCommit"
-    }
-}
-
-$versionFilePath = Join-Path $Root 'ci/version.txt'
 if (-not (Test-Path -LiteralPath $versionFilePath -PathType Leaf)) {
     throw "version file not found: $versionFilePath"
 }
@@ -86,67 +76,47 @@ if ($version -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
     throw "invalid version '$version' in $versionFilePath (expected MAJOR.MINOR.PATCH)"
 }
 
-Write-Host "building $Image $version from $Root (revision $revision)"
-$buildArgs = @(
-    'buildx', 'build',
-    '--platform', $Platform,
-    '--load',
-    '--build-arg', "DEPLOY_REVISION=$revision",
-    '--label', 'com.co3d.service=public',
-    '--label', "com.co3d.service.name=$Service",
-    '--label', "com.co3d.deploy.revision=$revision",
-    '-t', $Image
-)
-if ($NoCache) { $buildArgs += '--no-cache' }
-$buildArgs += $Root
-& docker @buildArgs
-if ($LASTEXITCODE -ne 0) { throw "docker buildx build ($Service) failed (exit $LASTEXITCODE)" }
-
-$labelsJson = & docker image inspect --format '{{json .Config.Labels}}' $Image
-if ($LASTEXITCODE -ne 0) { throw "docker image inspect ($Service) failed (exit $LASTEXITCODE)" }
-$labels = $labelsJson | ConvertFrom-Json
-$labelService = $labels.PSObject.Properties['com.co3d.service']
-$labelName = $labels.PSObject.Properties['com.co3d.service.name']
-$labelRevision = $labels.PSObject.Properties['com.co3d.deploy.revision']
-if (
-    $null -eq $labelService -or $labelService.Value -ne 'public' -or
-    $null -eq $labelName -or $labelName.Value -ne $Service -or
-    $null -eq $labelRevision -or $labelRevision.Value -ne $revision
-) {
-    throw 'image labels do not match the website contract'
+if (-not $SkipTests) {
+    Write-Host 'running ci/test.ps1'
+    & (Join-Path $PSScriptRoot 'test.ps1')
+    if ($LASTEXITCODE -ne 0) { throw "tests failed (exit $LASTEXITCODE)" }
 }
 
-& docker save -o $rawTar $Image
-if ($LASTEXITCODE -ne 0) { throw "docker save ($Service) failed (exit $LASTEXITCODE)" }
+$seedIncluded = $false
+if (Test-Path -LiteralPath $SeedSource -PathType Leaf) {
+    if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+        throw "node not found on PATH (required to export $SeedSource)"
+    }
+    Write-Warning "ci/deploy.sqlite found: the packed image will replace the production database."
+    Write-Host "exporting database seed from $SeedSource"
+    & node (Join-Path $Root 'ci/export-seed.js') $SeedSource $SeedTarget
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $SeedTarget -Force -ErrorAction SilentlyContinue
+        throw "database seed export failed (exit $LASTEXITCODE)"
+    }
+    if (-not (Test-Path -LiteralPath $SeedTarget -PathType Leaf)) {
+        throw "database seed export did not create $SeedTarget"
+    }
+    $seedIncluded = $true
+    $seedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $SeedTarget).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText(
+        $seedMarker,
+        "$seedHash`n",
+        (New-Object System.Text.UTF8Encoding($false))
+    )
+    $seedKiB = [Math]::Round((Get-Item -LiteralPath $SeedTarget).Length / 1KB, 1)
+    Write-Host "database seed: $SeedTarget ($seedKiB KiB)"
+}
 
-& zstd -T0 -3 -f -o $archive $rawTar
-if ($LASTEXITCODE -ne 0) { throw "zstd ($Service) failed (exit $LASTEXITCODE)" }
-Remove-Item -LiteralPath $rawTar -Force
-
-$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
-$leaf = Split-Path -Leaf $archive
 [System.IO.File]::WriteAllText(
-    $checksum,
-    "$hash  $leaf`n",
-    (New-Object System.Text.ASCIIEncoding)
-)
-[System.IO.File]::WriteAllText(
-    $revisionFile,
-    "$revision`n",
+    $preparedVersionFile,
+    "$version`n",
     (New-Object System.Text.UTF8Encoding($false))
 )
 
-$versionParts = $version.Split('.')
-$versionParts[2] = [string](([int]$versionParts[2]) + 1)
-$nextVersion = $versionParts -join '.'
-[System.IO.File]::WriteAllText(
-    $versionFilePath,
-    "$nextVersion`n",
-    (New-Object System.Text.UTF8Encoding($false))
-)
-
-$sizeMiB = [Math]::Round((Get-Item -LiteralPath $archive).Length / 1MB, 1)
-Write-Host "archive: $archive ($sizeMiB MiB)"
-Write-Host "checksum: $checksum"
-Write-Host "revision: $revision"
-Write-Host "version: $version (next build: $nextVersion)"
+$testState = if ($SkipTests) { 'skipped' } else { 'passed' }
+Write-Host "prepared version $version (tests $testState)"
+if ($seedIncluded) {
+    Write-Host "prepared database seed: $SeedTarget"
+}
+Write-Host "next: run ci/pack.ps1 on the host"

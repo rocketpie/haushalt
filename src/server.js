@@ -10,6 +10,7 @@ const { createPushService } = require('./push');
 const { createReminderService } = require('./reminders');
 const { createApp } = require('./app');
 const { createLogStore, createLogger } = require('./logging');
+const { applySeedIfNeeded } = require('./seed');
 
 const envFile = path.join(__dirname, '..', '.env');
 if (fs.existsSync(envFile)) {
@@ -24,11 +25,37 @@ const config = buildConfig(process.env);
 const logStore = createLogStore({ dataDir: config.dataDir });
 const logger = createLogger({ logStore });
 
+const seedPath = path.join(__dirname, 'seed.sql');
+const databaseExisted = fs.existsSync(config.dbPath);
 const store = new Store({
   dbPath: config.dbPath,
   adminEmail: config.adminEmail,
   logger,
 });
+
+if (fs.existsSync(seedPath)) {
+  if (config.isProduction && config.deployRevision) {
+    try {
+      applySeedIfNeeded({
+        db: store.db,
+        dataDir: config.dataDir,
+        deployRevision: config.deployRevision,
+        seedPath,
+        databaseExisted,
+        logger,
+      });
+    } catch (error) {
+      logger.error(`[db] Seed konnte nicht angewendet werden: ${error?.stack || error}`);
+      store.close();
+      process.exit(1);
+    }
+  } else {
+    logger.warn(
+      '[db] src/seed.sql gefunden, aber kein Produktions-Deploy; Seed wird ignoriert.',
+    );
+  }
+}
+
 const mailer = createMailer(config, logger);
 const pushService = createPushService({ store, config, logger });
 const reminders = createReminderService({ store, pushService, config, logger });
