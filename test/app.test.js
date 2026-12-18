@@ -786,6 +786,78 @@ test('changes for an entry deleted on another device are rejected cleanly', asyn
   assert.equal(staleCheck.response.status, 404);
 });
 
+test('shopping items are moved by PATCH order and rebalanced by prepare and complete', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'admin@example.com');
+  const maxPosition = 2 ** 31 - 1;
+
+  async function add(name) {
+    const response = await api.request('/api/shopping', { method: 'POST', body: { name } });
+    return response.data.entry;
+  }
+  const apple = await add('Apfel');
+  const milk = await add('Milch');
+  const bread = await add('Brot');
+  assert.ok(apple.position < milk.position && milk.position < bread.position);
+
+  const mixed = await api.request(`/api/shopping/${bread.id}`, {
+    method: 'PATCH',
+    body: { order: 0.5, checked: true },
+  });
+  assert.equal(mixed.response.status, 400);
+  const invalid = await api.request(`/api/shopping/${bread.id}`, {
+    method: 'PATCH',
+    body: { order: 'vorn' },
+  });
+  assert.equal(invalid.response.status, 400);
+
+  const between = await api.request(`/api/shopping/${bread.id}`, {
+    method: 'PATCH',
+    body: { order: 0.5 },
+  });
+  assert.equal(between.response.status, 200);
+  let list = await api.request('/api/shopping');
+  assert.deepEqual(list.data.entries.map((entry) => entry.name), ['Apfel', 'Brot', 'Milch']);
+
+  const movedToTop = await api.request(`/api/shopping/${milk.id}`, {
+    method: 'PATCH',
+    body: { order: -0.5 },
+  });
+  assert.equal(movedToTop.response.status, 200);
+  assert.equal(movedToTop.data.entry.position, -0.5);
+  list = await api.request('/api/shopping');
+  assert.deepEqual(list.data.entries.map((entry) => entry.name), ['Milch', 'Apfel', 'Brot']);
+
+  const prepared = await api.request('/api/shopping/prepare/apply', {
+    method: 'POST',
+    body: { names: [] },
+  });
+  assert.equal(prepared.response.status, 200);
+  const preparedPositions = prepared.data.entries.map((entry) => entry.position);
+  preparedPositions.forEach((position, index) => {
+    const expected = ((index + 1) * maxPosition) / (preparedPositions.length + 1);
+    assert.ok(Math.abs(position - expected) < 1e-3);
+  });
+
+  const appleEntry = prepared.data.entries.find((entry) => entry.name === 'Apfel');
+  await api.request(`/api/shopping/${appleEntry.id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+  const completed = await api.request('/api/shopping/complete', {
+    method: 'POST',
+    body: { purchased_on: '2026-12-18', market: 'Rewe', total_price_cents: null },
+  });
+  assert.equal(completed.response.status, 200);
+
+  list = await api.request('/api/shopping');
+  list.data.entries.forEach((entry, index) => {
+    const expected = ((index + 1) * maxPosition) / (list.data.entries.length + 1);
+    assert.ok(Math.abs(entry.position - expected) < 1e-3);
+  });
+});
+
 test('delimiters are list entries, survive completion with items and vanish when empty', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
@@ -903,6 +975,11 @@ test('todos can be reordered by position', async () => {
     list.data.open.map((todo) => todo.title),
     ['Drittens', 'Erstens', 'Zweitens'],
   );
+  const maxPosition = 2 ** 31 - 1;
+  list.data.open.forEach((todo, index) => {
+    const expected = ((index + 1) * maxPosition) / (list.data.open.length + 1);
+    assert.ok(Math.abs(todo.position - expected) < 1e-3);
+  });
 });
 
 test('settings store the display name for the assistant and changes page', async () => {

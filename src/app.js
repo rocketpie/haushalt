@@ -1091,6 +1091,21 @@ function createApp({
     }
 
     const patch = {};
+    const moveRequested = req.body?.order !== undefined;
+    if (moveRequested) {
+      if (
+        req.body?.name !== undefined ||
+        req.body?.type !== undefined ||
+        req.body?.checked !== undefined ||
+        req.body?.quantity !== undefined
+      ) {
+        return res.status(400).json({ error: 'Die Reihenfolge kann nur einzeln geändert werden.' });
+      }
+      if (typeof req.body.order !== 'number' || !Number.isFinite(req.body.order)) {
+        return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
+      }
+      patch.position = req.body.order;
+    }
     if (req.body?.name !== undefined) {
       const name = truncate(normalizeName(req.body.name), 200);
       if (!name) return res.status(400).json({ error: 'Der Name darf nicht leer sein.' });
@@ -1135,20 +1150,6 @@ function createApp({
       return res.status(404).json({ error: 'Artikel nicht gefunden.' });
     }
     res.json({ ok: true });
-  });
-
-  app.post('/api/shopping/reorder', requireApiAuth, (req, res) => {
-    if (!Array.isArray(req.body?.ids)) {
-      return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
-    }
-    const ids = req.body.ids.map((id) => Number(id));
-    if (ids.some((id) => !Number.isInteger(id) || id < 1)) {
-      return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
-    }
-
-    const entries = store.reorderShoppingEntries({ ids, email: req.auth.email });
-    if (!entries) return res.status(400).json({ error: 'Ungültige Reihenfolge.' });
-    res.json({ entries });
   });
 
   // -------------------------------------------------------------- favourites

@@ -15,8 +15,15 @@ const {
 
 const SCHEMA_VERSION = 5;
 const SNAPSHOT_LIMIT = 50;
+const POSITION_MAX = 2 ** 31 - 1;
 const DAY_MS = 86_400_000;
 const schemaSql = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
+
+function spreadPositions(count) {
+  if (count <= 0) return [];
+  const spacing = POSITION_MAX / (count + 1);
+  return Array.from({ length: count }, (_, index) => (index + 1) * spacing);
+}
 
 function daysBetweenDateStrings(fromDate, toDate) {
   const from = Date.parse(`${fromDate}T00:00:00Z`);
@@ -612,32 +619,30 @@ class Store {
     });
   }
 
+  #rebalanceShoppingPositionsUnlocked() {
+    const rows = this.#listShoppingEntriesUnlocked();
+    const positions = spreadPositions(rows.length);
+    const update = this.db.prepare('UPDATE list_entries SET position = ? WHERE id = ?');
+    rows.forEach((row, index) => update.run(positions[index], row.id));
+  }
+
   #removeEmptyDelimitersUnlocked() {
     const rows = this.#listShoppingEntriesUnlocked();
-    const kept = [];
     const remove = this.db.prepare('DELETE FROM list_entries WHERE id = ?');
-    const reposition = this.db.prepare('UPDATE list_entries SET position = ? WHERE id = ?');
 
     for (let index = 0; index < rows.length; index += 1) {
       const row = rows[index];
-      if (row.type === 'delimiter') {
-        let hasItem = false;
-        for (let lookahead = index + 1; lookahead < rows.length; lookahead += 1) {
-          if (rows[lookahead].type === 'delimiter') break;
-          if (rows[lookahead].type === 'item') {
-            hasItem = true;
-            break;
-          }
-        }
-        if (!hasItem) {
-          remove.run(row.id);
-          continue;
+      if (row.type !== 'delimiter') continue;
+      let hasItem = false;
+      for (let lookahead = index + 1; lookahead < rows.length; lookahead += 1) {
+        if (rows[lookahead].type === 'delimiter') break;
+        if (rows[lookahead].type === 'item') {
+          hasItem = true;
+          break;
         }
       }
-      kept.push(row);
+      if (!hasItem) remove.run(row.id);
     }
-
-    kept.forEach((row, index) => reposition.run(index, row.id));
   }
 
   listShoppingEntries() {
@@ -776,7 +781,7 @@ class Store {
     });
   }
 
-  updateShoppingEntry({ id, name, checked, type, quantity, email, source = 'user' }) {
+  updateShoppingEntry({ id, name, checked, type, quantity, position, email, source = 'user' }) {
     return this.#tx(() => {
       const entry = this.getShoppingEntry(id);
       if (!entry) return null;
@@ -827,6 +832,14 @@ class Store {
         }
       }
 
+      if (position !== undefined) {
+        if (!Number.isFinite(position)) return null;
+        if (position !== entry.position) {
+          fields.push('position = ?');
+          values.push(position);
+        }
+      }
+
       if (fields.length === 0) return { entry, changed: false };
       this.#snapshotShopping(email, source);
       this.db
@@ -842,28 +855,6 @@ class Store {
       this.#snapshotShopping(email, source);
       this.db.prepare('DELETE FROM list_entries WHERE id = ?').run(id);
       return true;
-    });
-  }
-
-  reorderShoppingEntries({ ids, email, source = 'user' }) {
-    const current = this.#listShoppingEntriesUnlocked();
-    const currentIds = current.map((entry) => entry.id);
-    const desired = ids.map((id) => Number(id));
-    const desiredSet = new Set(desired);
-
-    if (
-      desired.length !== currentIds.length ||
-      desiredSet.size !== desired.length ||
-      !currentIds.every((id) => desiredSet.has(id))
-    ) {
-      return null;
-    }
-    if (currentIds.every((id, index) => id === desired[index])) return current;
-
-    return this.#writeShopping(email, source, () => {
-      const update = this.db.prepare('UPDATE list_entries SET position = ? WHERE id = ?');
-      desired.forEach((id, index) => update.run(index, id));
-      return this.#listShoppingEntriesUnlocked();
     });
   }
 
@@ -917,13 +908,14 @@ class Store {
         `INSERT INTO list_entries (id, type, name, quantity, position, checked_at)
          VALUES (?, ?, ?, ?, ?, ?)`,
       );
+      const positions = spreadPositions(ordered.length);
       ordered.forEach((entry, index) => {
         insert.run(
           entry.id ?? null,
           entry.type,
           entry.name,
           this.#normalizeShoppingQuantity(entry.quantity, 1) || 1,
-          index,
+          positions[index],
           entry.checked_at ?? null,
         );
       });
@@ -963,6 +955,7 @@ class Store {
       }
 
       this.#removeEmptyDelimitersUnlocked();
+      this.#rebalanceShoppingPositionsUnlocked();
       // Completion is the commit point; changes before the shop are no longer
       // interesting and the stack starts fresh for the next one.
       this.db.prepare('DELETE FROM list_snapshots').run();
@@ -1197,6 +1190,7 @@ class Store {
           entry.checked_at ?? null,
         );
       });
+      this.#rebalanceShoppingPositionsUnlocked();
       return this.#listShoppingEntriesUnlocked();
     });
   }
@@ -1253,7 +1247,8 @@ class Store {
 
     this.#tx(() => {
       const update = this.db.prepare('UPDATE todos SET position = ? WHERE id = ?');
-      desired.forEach((id, index) => update.run(index, id));
+      const positions = spreadPositions(desired.length);
+      desired.forEach((id, index) => update.run(positions[index], id));
     });
     return this.listTodos();
   }

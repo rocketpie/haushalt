@@ -43,7 +43,7 @@
     let migrated = false;
     const queue = [];
     for (const operation of stored) {
-      if (!operation || !['add', 'check', 'set_quantity'].includes(operation.op)) continue;
+      if (!operation || !['add', 'check', 'set_quantity', 'move'].includes(operation.op)) continue;
       let next = operation;
       // Earlier builds stored operations without their own id. Keep an
       // existing queue usable after an update instead of dropping it.
@@ -85,6 +85,57 @@
     const n = Number(value);
     if (!Number.isInteger(n) || n < 1) return 1;
     return Math.min(99, n);
+  }
+
+  const POSITION_STEP = 1;
+  const POSITION_HASH_BITS = 24;
+
+  function hashPositionKey(value) {
+    let hash = 2166136261;
+    for (const character of String(value)) {
+      hash ^= character.codePointAt(0);
+      hash = Math.imul(hash, 16777619);
+    }
+    return (hash >>> 8) & 0xffffff;
+  }
+
+  // Absolute order between the two neighbours in the current local list.
+  // The hash keeps independent inserts between the same neighbours apart and
+  // deterministic; it loses bits as the gap shrinks so it never spills past a
+  // neighbour or below the representable double resolution.
+  function shoppingMoveOrder(entry, previousEntry, nextEntry) {
+    let lower;
+    let upper;
+    if (previousEntry && nextEntry) {
+      lower = Number(previousEntry.position);
+      upper = Number(nextEntry.position);
+    } else if (previousEntry) {
+      lower = Number(previousEntry.position);
+      upper = lower + POSITION_STEP;
+    } else if (nextEntry) {
+      upper = Number(nextEntry.position);
+      lower = upper - POSITION_STEP;
+    } else {
+      return null;
+    }
+    if (!Number.isFinite(lower) || !Number.isFinite(upper) || upper <= lower) return null;
+
+    const gap = upper - lower;
+    const resolution = Math.max(Math.abs(lower), Math.abs(upper), 1) * Number.EPSILON;
+    const availableBits = Math.floor(Math.log2(gap / resolution));
+    if (!Number.isFinite(availableBits)) return null;
+    const jitterBits = Math.max(0, Math.min(POSITION_HASH_BITS, availableBits - 2));
+
+    let fraction = 0.5;
+    if (jitterBits > 0) {
+      const hash = hashPositionKey(entry.id);
+      const bins = 2 ** jitterBits;
+      const bin = hash >>> (POSITION_HASH_BITS - jitterBits);
+      fraction = 0.25 + 0.5 * ((bin + 0.5) / bins);
+    }
+    const order = lower + gap * fraction;
+    if (!Number.isFinite(order) || !(order > lower && order < upper)) return null;
+    return order;
   }
 
   const QTY_STEPS = (() => {
@@ -279,8 +330,27 @@
         document.removeEventListener('pointerup', end);
         document.removeEventListener('pointercancel', end);
         row.classList.remove('is-dragging');
-        const ids = [...container.querySelectorAll('.item')].map((node) => Number(node.dataset.id));
-        if (ids.join(',') !== startOrder.join(',')) onReorder(ids);
+        const nodes = [...container.querySelectorAll('.item')];
+        const currentDomOrder = nodes.map((node) => node.dataset.id);
+        if (currentDomOrder.join(',') === startOrder.join(',')) return;
+        const movedIndex = nodes.indexOf(row);
+        const movedId = Number(row.dataset.id);
+        const previousId =
+          movedIndex > 0 ? Number(nodes[movedIndex - 1].dataset.id) : null;
+        const nextId =
+          movedIndex >= 0 && movedIndex < nodes.length - 1
+            ? Number(nodes[movedIndex + 1].dataset.id)
+            : null;
+        onReorder(
+          nodes.map((node) => Number(node.dataset.id)),
+          {
+            domIds: currentDomOrder,
+            movedDomId: row.dataset.id,
+            movedId,
+            previousId,
+            nextId,
+          },
+        );
       };
 
       document.addEventListener('pointermove', move);
@@ -738,6 +808,19 @@
     saveQueue(queue);
   }
 
+  function queueMove(entry, order) {
+    const queue = readQueue();
+    const waiting = latestUnsentOperation(
+      queue,
+      (operation) => operation.op === 'move' && Number(operation.id) === Number(entry.id),
+    );
+    if (waiting) waiting.order = order;
+    else {
+      queue.push({ op_id: newClientId(), op: 'move', id: entry.id, order });
+    }
+    saveQueue(queue);
+  }
+
   function findOperationEntry(operation) {
     const entries = state.shopping?.entries || [];
     if (operation.id !== undefined && operation.id !== null) {
@@ -769,6 +852,19 @@
   }
 
   function applyOperationResult(operation, result) {
+    if (operation.op === 'move') {
+      const entry = findOperationEntry(operation);
+      if (
+        entry &&
+        result.entry &&
+        Number.isFinite(Number(result.entry.position)) &&
+        !hasQueuedChangesFor(entry)
+      ) {
+        entry.position = Number(result.entry.position);
+      }
+      return;
+    }
+
     if (operation.op === 'add') {
       const entry = findOperationEntry(operation);
       const serverEntry = result.entry;
@@ -821,6 +917,13 @@
       return api(`/api/shopping/${Number(id)}`, {
         method: 'PATCH',
         body: { checked: operation.checked === true },
+        timeoutMs: 10_000,
+      });
+    }
+    if (operation.op === 'move') {
+      return api(`/api/shopping/${Number(id)}`, {
+        method: 'PATCH',
+        body: { order: operation.order },
         timeoutMs: 10_000,
       });
     }
@@ -961,16 +1064,44 @@
     }
   }
 
-  async function reorderShopping(ids) {
-    if (!(await ensureShoppingQueueEmpty())) return;
-    try {
-      const result = await api('/api/shopping/reorder', { method: 'POST', body: { ids } });
-      state.shopping = { ...state.shopping, entries: result.entries };
+  function reorderShopping(ids, move) {
+    const entries = state.shopping?.entries || [];
+    if (!move || typeof move.movedDomId !== 'string' || !Array.isArray(move.domIds)) {
       renderShopping();
-    } catch (error) {
-      toast(error.message, 'error');
-      await loadShopping();
+      return;
     }
+
+    const entriesByDomId = new Map(entries.map((entry) => [entryDomId(entry), entry]));
+    const ordered = move.domIds.map((domId) => entriesByDomId.get(domId)).filter(Boolean);
+    if (ordered.length !== entries.length) {
+      renderShopping();
+      return;
+    }
+    const index = ordered.findIndex((entry) => entryDomId(entry) === move.movedDomId);
+    if (index < 0) {
+      renderShopping();
+      return;
+    }
+    const movedEntry = ordered[index];
+    if (movedEntry.pending) {
+      renderShopping();
+      return;
+    }
+    const previousEntry = index > 0 ? ordered[index - 1] : null;
+    const nextEntry = index < ordered.length - 1 ? ordered[index + 1] : null;
+    const order = shoppingMoveOrder(movedEntry, previousEntry, nextEntry);
+    if (order === null) {
+      renderShopping();
+      toast('Die Reihenfolge ist zu eng geworden. Bitte Einkauf vorbereiten oder abschließen.', 'info');
+      return;
+    }
+
+    state.shopping.entries = ordered;
+    movedEntry.position = order;
+    queueMove(movedEntry, order);
+    saveShoppingCache();
+    renderShopping();
+    void drainShoppingQueue();
   }
 
   async function openCompleteShopping() {

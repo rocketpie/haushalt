@@ -2,10 +2,10 @@
 
 ## Goal
 
-Tick items, change quantities and add new ones in a supermarket without
-reception. Everything else (delete, rename, reorder, completion) stays
-online-only, because those actions are rare during a shop and their conflict
-handling would complicate the client.
+Tick items, change quantities, add new ones and reorder the list in a
+supermarket without reception. Everything else (delete, rename, completion)
+stays online-only, because those actions are rare during a shop and their
+conflict handling would complicate the client.
 
 ## What the client keeps
 
@@ -27,8 +27,8 @@ state. Nothing is copied to the server beyond the existing list tables.
 
 ## One path for online and offline changes
 
-Abhaken, quantity changes and adds always follow the same steps, regardless of
-`navigator.onLine`:
+Abhaken, quantity changes, adds and reordering always follow the same steps,
+regardless of `navigator.onLine`:
 
 1. update the local list immediately,
 2. persist an operation in the queue,
@@ -44,7 +44,8 @@ Queue entries have their own stable `op_id`:
 [
   { "op_id": "…", "op": "add", "client_id": "3f2c…", "name": "Milch", "quantity": 2, "checked": false },
   { "op_id": "…", "op": "check", "id": 42, "checked": true },
-  { "op_id": "…", "op": "set_quantity", "id": 42, "quantity": 5 }
+  { "op_id": "…", "op": "set_quantity", "id": 42, "quantity": 5 },
+  { "op_id": "…", "op": "move", "id": 42, "order": 1073741823.5 }
 ]
 ```
 
@@ -67,11 +68,13 @@ API calls an online client uses:
 
 - `check` → `PATCH /api/shopping/:id` with `{ checked }`
 - `set_quantity` → `PATCH /api/shopping/:id` with `{ quantity }`
+- `move` → `PATCH /api/shopping/:id` with `{ order }`
 - `add` → `POST /api/shopping` with `{ name, quantity, checked, client_id }`
 
 Every operation is repeatable:
 
-- setting a check state or a quantity has the same result when repeated,
+- setting a check state, a quantity or an absolute order has the same result
+  when repeated,
 - a `POST` with an existing `client_id` returns the existing entry instead of
   creating another row, so a retry after a lost response is safe,
 - adding the same open name again does not create a duplicate and leaves its
@@ -86,8 +89,22 @@ silently.
 While any operation is queued, the local list stays authoritative and a server
 list response never overwrites it. `refreshShopping()` first drains the queue
 and only loads the server list when the queue is empty. Online-only actions
-(rename, delete, reorder, completion, preparing a shop, the assistant) require
-an empty queue and trigger a drain first.
+(rename, delete, completion, preparing a shop, the assistant) require an empty
+queue and trigger a drain first.
+
+## Ordering positions
+
+Both `list_entries.position` and `todos.position` are `REAL`. Ordering uses
+fractional positions and dynamic virtual neighbours rather than fixed bounds:
+
+- appending uses `currentMax + 1`,
+- moving to the end places the item between `currentMax` and `currentMax + 1`,
+- moving to the start places it between `currentMin - 1` and `currentMin`,
+- moving between two items places it in the middle half of their gap.
+
+Reordering a shopping item is a `PATCH /api/shopping/:id` with `{ order }` and
+is a queued `move` operation. The client computes the absolute target order
+from its current local neighbours and the dragged item's stable id; 
 
 ## When syncing happens
 
@@ -111,7 +128,9 @@ idempotent via `client_id` and the open-name duplicate rule.
 
 If one device completes a purchase while another still has queued changes for
 the removed rows, those follow-up operations receive 404 and are dropped; the
-next refresh shows the completed list.
+next refresh shows the completed list. Concurrent moves are applied in arrival
+order; the last absolute order wins, and same-gap inserts from different
+devices use the deterministic id hash rather than arrival order.
 
 ## Service worker
 
@@ -146,10 +165,11 @@ the simpler model above, and these points should not be reintroduced:
 
 ## Deliberate limits
 
-- No mutation queue for delete, rename, reorder or completion. Those controls
-  require a drained queue.
+- No mutation queue for delete, rename or completion. Those controls require a
+  drained queue.
 - No automatic merge UI. Conflicting changes on the same item/field resolve by
-  arrival order at the server.
+  arrival order at the server; stale absolute orders after a redistribution are
+  not translated into the new gaps.
 - No IndexedDB. The queue and one cached list are small enough for
   `localStorage`.
 - No offline completion of a purchase. "Einkauf erledigt" stays online-only.

@@ -63,9 +63,10 @@ Online changes and replayed offline operations use the same write paths, so
 each list change still creates a snapshot through `#writeShopping` or
 `#snapshotShopping`. `list_entries.client_id` is a client-generated UUID for
 an item added offline. Its partial unique index makes a `POST` retry return the
-existing row instead of inserting a duplicate. The imperative queue replay and
-concurrency rules live in `docs/offline.md`; there is no revision counter or
-batch sync endpoint.
+existing row instead of inserting a duplicate. List and todo ordering uses
+`REAL` positions with dynamic ends and redistribution; the position and queue
+rules live in `docs/offline.md`. There is no revision counter or batch sync
+endpoint.
 
 ## Rejected
 
