@@ -5,6 +5,7 @@
 
 # Coding
 - when coding, variable and function naming should be verbose. optimize code for readability.
+- With every change, recommend a conventional commit message at the very end of the output.
 
 # Documentation
 - document intent, decisions, reasoning or tradeoffs, not what the code does.
