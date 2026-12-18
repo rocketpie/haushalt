@@ -104,7 +104,8 @@ fractional positions and dynamic virtual neighbours rather than fixed bounds:
 
 Reordering a shopping item is a `PATCH /api/shopping/:id` with `{ order }` and
 is a queued `move` operation. The client computes the absolute target order
-from its current local neighbours and the dragged item's stable id; 
+from its current local neighbours and the dragged item's stable id (`client_id`
+for a pending add). The whole list is never sent.
 
 ## When syncing happens
 
@@ -137,7 +138,9 @@ devices use the deterministic id hash rather than arrival order.
 The service worker caches the app shell (scripts, styles, icons, manifest) and
 the `/einkauf` HTML response. The list itself is not in the cached HTML; it is
 loaded from the API or, when offline, from `localStorage`. That keeps caching
-per-user data out of the shared service-worker cache.
+per-user data out of the shared service-worker cache. The server substitutes
+the CI version (the same value used for asset URLs) into the cache name in
+`sw.js`, so every deploy creates a fresh cache and removes the old one.
 
 ## Learnings from the earlier offline implementation
 

@@ -128,7 +128,7 @@
 
     let fraction = 0.5;
     if (jitterBits > 0) {
-      const hash = hashPositionKey(entry.id);
+      const hash = hashPositionKey(entry.id ?? entry.client_id);
       const bins = 2 ** jitterBits;
       const bin = hash >>> (POSITION_HASH_BITS - jitterBits);
       fraction = 0.25 + 0.5 * ((bin + 0.5) / bins);
@@ -521,7 +521,7 @@
       const editing = editingShoppingId === domId;
       if (editing) row.classList.add('is-editing');
       row.dataset.editing = editing ? '1' : '0';
-      if (!pending && !editing) row.append(dragHandle());
+      if (!editing) row.append(dragHandle());
 
       if (!delimiter && !editing) {
         const label = el('label', 'check');
@@ -812,10 +812,32 @@
     const queue = readQueue();
     const waiting = latestUnsentOperation(
       queue,
-      (operation) => operation.op === 'move' && Number(operation.id) === Number(entry.id),
+      (operation) => {
+        if (operation.op !== 'move') return false;
+        if (
+          entry.client_id &&
+          operation.client_id &&
+          operation.client_id === entry.client_id
+        ) {
+          return true;
+        }
+        return (
+          entry.id !== null &&
+          operation.id !== undefined &&
+          operation.id !== null &&
+          Number(operation.id) === Number(entry.id)
+        );
+      },
     );
     if (waiting) waiting.order = order;
-    else {
+    else if (entry.pending) {
+      queue.push({
+        op_id: newClientId(),
+        op: 'move',
+        client_id: entry.client_id,
+        order,
+      });
+    } else {
       queue.push({ op_id: newClientId(), op: 'move', id: entry.id, order });
     }
     saveQueue(queue);
@@ -872,11 +894,11 @@
       entry.id = serverEntry.id;
       entry.type = serverEntry.type;
       entry.name = serverEntry.name;
-      entry.position = serverEntry.position;
-      // Keep the local id so follow-up check/quantity operations still find it.
+      // Keep the local id so follow-up operations still find it.
       entry.client_id = operation.client_id;
       entry.pending = false;
       if (!hasQueuedChangesFor(entry)) {
+        entry.position = serverEntry.position;
         entry.quantity = normalizeQty(serverEntry.quantity);
         entry.checked_at = serverEntry.checked_at || null;
       }
@@ -1083,10 +1105,6 @@
       return;
     }
     const movedEntry = ordered[index];
-    if (movedEntry.pending) {
-      renderShopping();
-      return;
-    }
     const previousEntry = index > 0 ? ordered[index - 1] : null;
     const nextEntry = index < ordered.length - 1 ? ordered[index + 1] : null;
     const order = shoppingMoveOrder(movedEntry, previousEntry, nextEntry);
