@@ -8,7 +8,7 @@ const { once } = require('node:events');
 const { afterEach, test } = require('node:test');
 
 const { createApp } = require('../src/app');
-const { buildConfig } = require('../src/config');
+const { buildConfig, readAppVersion } = require('../src/config');
 const { Store } = require('../src/db');
 const { createReminderService } = require('../src/reminders');
 const { localDate } = require('../src/util');
@@ -1073,6 +1073,11 @@ test('shopping and todos live on separate pages', async () => {
 
   const shopping = await api.request('/einkauf');
   assert.equal(shopping.response.status, 200);
+  assert.ok(shopping.data.includes(`/app.js?v=${readAppVersion()}`));
+  const serviceWorker = await api.request('/sw.js');
+  assert.equal(serviceWorker.response.status, 200);
+  assert.ok(serviceWorker.data.includes(`haushalt-static-${readAppVersion()}`));
+  assert.ok(!serviceWorker.data.includes('__APP_VERSION__'));
   assert.match(shopping.data, /id="einkauf"/);
   assert.doesNotMatch(shopping.data, /id="todos"/);
   assert.match(shopping.data, /data-kind="shopping"/);

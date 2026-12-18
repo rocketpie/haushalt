@@ -132,4 +132,4 @@ function buildConfig(env = process.env) {
   };
 }
 
-module.exports = { buildConfig, ROOT };
+module.exports = { buildConfig, ROOT, readAppVersion };

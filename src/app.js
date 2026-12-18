@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
 
@@ -404,7 +405,16 @@ function createApp({
     }
   }
 
+  const assetVersion = String(config.version || 'dev').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const serviceWorkerScript = fs
+    .readFileSync(path.join(config.root, 'public', 'sw.js'), 'utf8')
+    .replaceAll('__APP_VERSION__', assetVersion);
+
   app.use(securityHeaders(config));
+  app.get('/sw.js', (req, res) => {
+    res.setHeader('Cache-Control', 'no-cache');
+    res.type('application/javascript').send(serviceWorkerScript);
+  });
   app.use(
     express.static(path.join(config.root, 'public'), {
       etag: true,

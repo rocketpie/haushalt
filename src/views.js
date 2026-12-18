@@ -1,10 +1,12 @@
 'use strict';
 
 const { formatGermanDate } = require('./util');
+const { readAppVersion } = require('./config');
 
-// Bump this whenever static assets change. The versioned URL bypasses an old
-// service-worker cache even before the new worker has taken over.
-const ASSET_VERSION = '2026-12-12-1';
+// Every packed image carries its CI version from ci/version.txt. Using it in
+// the asset URL invalidates browser and service-worker caches on each deploy
+// without a manually maintained asset version.
+const ASSET_VERSION = readAppVersion();
 
 function assetUrl(src) {
   const separator = src.includes('?') ? '&' : '?';
