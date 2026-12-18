@@ -83,7 +83,6 @@ test('a database snapshot reaches the current schema without data loss', async (
       );
 
       assert.equal(store.getMeta('schema_version'), '5');
-      assert.ok(store.getListRevision() >= 1);
 
       const tables = new Set(
         store.db

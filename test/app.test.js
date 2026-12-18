@@ -352,7 +352,7 @@ test('shopping entries stay in the list until the purchase is completed', async 
   assert.equal(edited.data.purchase.total_price_cents, 3999);
 });
 
-test('quantities are validated on add, patch and offline sync', async () => {
+test('quantities are validated on add and patch', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
   await loginAs(api, 'admin@example.com');
@@ -362,6 +362,8 @@ test('quantities are validated on add, patch and offline sync', async () => {
     { name: 'Reis', quantity: true },
     { name: 'Reis', quantity: 100 },
     { name: 'Reis', quantity: 0 },
+    { name: 'Reis', checked: 'ja' },
+    { name: 'Reis', client_id: '' },
   ]) {
     const invalid = await api.request('/api/shopping', { method: 'POST', body });
     assert.equal(invalid.response.status, 400);
@@ -389,7 +391,6 @@ test('quantities are validated on add, patch and offline sync', async () => {
   });
   assert.equal(patched.response.status, 200);
   assert.equal(patched.data.entry.quantity, 5);
-  assert.ok(Number.isInteger(patched.data.version));
 
   const invalidPatch = await api.request(`/api/shopping/${id}`, {
     method: 'PATCH',
@@ -397,25 +398,15 @@ test('quantities are validated on add, patch and offline sync', async () => {
   });
   assert.equal(invalidPatch.response.status, 400);
 
-  const current = await api.request('/api/shopping');
-  const synced = await api.request('/api/shopping/sync', {
-    method: 'POST',
-    body: {
-      base_version: current.data.version,
-      operations: [{ op: 'set_quantity', id, quantity: '7' }],
-    },
+  const changed = await api.request(`/api/shopping/${id}`, {
+    method: 'PATCH',
+    body: { quantity: 7 },
   });
-  assert.equal(synced.response.status, 200);
-  assert.equal(synced.data.entries.find((entry) => entry.id === id).quantity, 7);
+  assert.equal(changed.response.status, 200);
+  assert.equal(changed.data.entry.quantity, 7);
 
-  const invalidSync = await api.request('/api/shopping/sync', {
-    method: 'POST',
-    body: {
-      base_version: synced.data.version,
-      operations: [{ op: 'set_quantity', id, quantity: '7x' }],
-    },
-  });
-  assert.equal(invalidSync.response.status, 400);
+  const list = await api.request('/api/shopping');
+  assert.equal(list.data.entries.find((entry) => entry.id === id).quantity, 7);
 
   const section = await api.request('/api/shopping', {
     method: 'POST',
@@ -636,7 +627,7 @@ test('favorites are per user and survive deleting or renaming the entry', async 
   const beforeSecondToggle = await admin.request('/api/shopping');
   await admin.request('/api/favorites/toggle', { method: 'POST', body: { name: 'Brot' } });
   const afterSecondToggle = await admin.request('/api/shopping');
-  assert.equal(afterSecondToggle.data.version, beforeSecondToggle.data.version);
+  assert.deepEqual(afterSecondToggle.data.entries, beforeSecondToggle.data.entries);
 
   const shopping = await admin.request('/api/shopping');
   assert.deepEqual(shopping.data.favorites, ['Brot', 'Milch']);
@@ -670,64 +661,129 @@ test('favorites are per user and survive deleting or renaming the entry', async 
   assert.deepEqual(memberFavorites.data.favorites, []);
 });
 
-test('offline sync rejects a stale revision and add retries stay idempotent', async () => {
+test('offline add retries with the same client id stay idempotent', async () => {
   const { client, loginAs } = await makeSetup();
   const api = client();
   await loginAs(api, 'admin@example.com');
 
-  const empty = await api.request('/api/shopping');
-  const emptyVersion = empty.data.version;
-  assert.ok(emptyVersion >= 1);
-
-  const online = await api.request('/api/shopping', {
-    method: 'POST',
-    body: { name: 'Reis' },
-  });
-  assert.ok(online.response.status === 201);
-
-  const stale = await api.request('/api/shopping/sync', {
+  const added = await api.request('/api/shopping', {
     method: 'POST',
     body: {
-      base_version: emptyVersion,
-      operations: [{ op: 'add', client_id: 'client-a', name: 'Nudeln' }],
+      name: 'Nudeln',
+      quantity: 2,
+      checked: true,
+      client_id: 'client-nudeln',
     },
   });
-  assert.equal(stale.response.status, 409);
-  assert.match(stale.data.error, /geändert/);
+  assert.equal(added.response.status, 201);
+  assert.equal(added.data.created, true);
+  assert.equal(added.data.entry.client_id, 'client-nudeln');
+  assert.equal(added.data.entry.quantity, 2);
+  assert.ok(added.data.entry.checked_at);
+  const id = added.data.entry.id;
 
-  const current = await api.request('/api/shopping');
-  const synced = await api.request('/api/shopping/sync', {
+  const retry = await api.request('/api/shopping', {
     method: 'POST',
     body: {
-      base_version: current.data.version,
-      operations: [
-        { op: 'add', client_id: 'client-b', name: 'Nudeln', checked: true },
-        {
-          op: 'check',
-          id: current.data.entries.find((entry) => entry.name === 'Reis').id,
-          checked: true,
-        },
-      ],
-    },
-  });
-  assert.equal(synced.response.status, 200);
-  assert.ok(synced.data.version > current.data.version);
-  const noodles = synced.data.entries.find((entry) => entry.name === 'Nudeln');
-  assert.ok(noodles);
-  assert.equal(noodles.client_id, 'client-b');
-  assert.ok(noodles.checked_at);
-  assert.deepEqual(synced.data.mapping, [{ client_id: 'client-b', id: noodles.id }]);
-
-  const retry = await api.request('/api/shopping/sync', {
-    method: 'POST',
-    body: {
-      base_version: synced.data.version,
-      operations: [{ op: 'add', client_id: 'client-b', name: 'Nudeln', checked: true }],
+      name: 'Nudeln',
+      quantity: 2,
+      checked: true,
+      client_id: 'client-nudeln',
     },
   });
   assert.equal(retry.response.status, 200);
-  assert.equal(retry.data.entries.filter((entry) => entry.name === 'Nudeln').length, 1);
-  assert.deepEqual(retry.data.mapping, [{ client_id: 'client-b', id: noodles.id }]);
+  assert.equal(retry.data.created, false);
+  assert.equal(retry.data.entry.id, id);
+
+  const open = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Brot', quantity: 2, client_id: 'client-brot' },
+  });
+  const duplicate = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'brot', quantity: 9, client_id: 'client-other' },
+  });
+  assert.equal(duplicate.response.status, 200);
+  assert.equal(duplicate.data.created, false);
+  assert.equal(duplicate.data.entry.id, open.data.entry.id);
+  assert.equal(duplicate.data.entry.quantity, 2);
+
+  const list = await api.request('/api/shopping');
+  assert.equal(list.data.entries.filter((entry) => entry.name === 'Nudeln').length, 1);
+  assert.equal(list.data.entries.filter((entry) => entry.name === 'Brot').length, 1);
+});
+
+test('concurrent offline changes apply independently and the last toggle wins', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'admin@example.com');
+
+  const add = (name) =>
+    api.request('/api/shopping', { method: 'POST', body: { name } }).then((result) => result.data.entry);
+  const reis = await add('Reis');
+  const milch = await add('Milch');
+
+  // Two devices come back online with different items checked: both survive.
+  const firstDevice = await api.request(`/api/shopping/${reis.id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+  const secondDevice = await api.request(`/api/shopping/${milch.id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+  assert.equal(firstDevice.response.status, 200);
+  assert.equal(secondDevice.response.status, 200);
+
+  let list = await api.request('/api/shopping');
+  assert.ok(list.data.entries.find((entry) => entry.id === reis.id).checked_at);
+  assert.ok(list.data.entries.find((entry) => entry.id === milch.id).checked_at);
+
+  // Check and quantity on the same item touch independent fields.
+  await api.request(`/api/shopping/${reis.id}`, {
+    method: 'PATCH',
+    body: { quantity: 3 },
+  });
+  await api.request(`/api/shopping/${reis.id}`, {
+    method: 'PATCH',
+    body: { checked: false },
+  });
+  await api.request(`/api/shopping/${reis.id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+  list = await api.request('/api/shopping');
+  let reisRow = list.data.entries.find((entry) => entry.id === reis.id);
+  assert.equal(reisRow.quantity, 3);
+  assert.ok(reisRow.checked_at);
+
+  // A later untick from another device wins without touching other items.
+  await api.request(`/api/shopping/${reis.id}`, {
+    method: 'PATCH',
+    body: { checked: false },
+  });
+  list = await api.request('/api/shopping');
+  reisRow = list.data.entries.find((entry) => entry.id === reis.id);
+  assert.equal(reisRow.checked_at, null);
+  assert.ok(list.data.entries.find((entry) => entry.id === milch.id).checked_at);
+});
+
+test('changes for an entry deleted on another device are rejected cleanly', async () => {
+  const { client, loginAs } = await makeSetup();
+  const api = client();
+  await loginAs(api, 'admin@example.com');
+
+  const added = await api.request('/api/shopping', {
+    method: 'POST',
+    body: { name: 'Butter' },
+  });
+  const id = added.data.entry.id;
+  await api.request(`/api/shopping/${id}`, { method: 'DELETE' });
+  const staleCheck = await api.request(`/api/shopping/${id}`, {
+    method: 'PATCH',
+    body: { checked: true },
+  });
+  assert.equal(staleCheck.response.status, 404);
 });
 
 test('delimiters are list entries, survive completion with items and vanish when empty', async () => {

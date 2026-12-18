@@ -11,8 +11,8 @@ handling would complicate the client.
 
 Per user, in `localStorage`:
 
-- the last list response (`entries`, `version`, suggestions, markets, favourites),
-- a queue of pending operations.
+- the last list response (`entries`, suggestions, markets, favourites),
+- an ordered queue of pending operations.
 
 Suggestions are derived, not cached separately: the last `suggestions`
 (purchase history) and `favorites` from `/api/shopping` are merged in the
@@ -25,55 +25,93 @@ next refresh.
 The key includes the e-mail address, so two accounts in one browser never share
 state. Nothing is copied to the server beyond the existing list tables.
 
-Queue shape:
+## One path for online and offline changes
+
+Abhaken, quantity changes and adds always follow the same steps, regardless of
+`navigator.onLine`:
+
+1. update the local list immediately,
+2. persist an operation in the queue,
+3. trigger a transfer in the background.
+
+The UI never waits for the network and never disables controls while a request
+is pending. If the network is unavailable, the operation simply stays in the
+queue and is retried later.
+
+Queue entries have their own stable `op_id`:
 
 ```json
 [
-  { "op": "check", "id": 42, "checked": true },
-  { "op": "set_quantity", "id": 42, "quantity": 5 },
-  { "op": "add", "client_id": "3f2c…", "name": "Milch", "quantity": 2, "checked": false }
+  { "op_id": "…", "op": "add", "client_id": "3f2c…", "name": "Milch", "quantity": 2, "checked": false },
+  { "op_id": "…", "op": "check", "id": 42, "checked": true },
+  { "op_id": "…", "op": "set_quantity", "id": 42, "quantity": 5 }
 ]
 ```
 
-A locally added item is rendered immediately. Ticking it updates the `checked`
-flag of its queued add instead of creating a separate check operation, because
-it has no server id yet. Changing its quantity likewise updates the add's
-`quantity` field. Existing items use a `set_quantity` operation; repeated
-changes to the same item replace the older queued quantity instead of growing
-the queue.
+A locally added item is rendered immediately with `pending: true`. Changes to
+that item before the add is confirmed are queued as follow-up operations with
+`client_id` instead of a numeric id; they resolve once the add response maps
+the `client_id` to the server row. The queued add itself is immutable once
+created. Older queues without `op_id` are migrated when read.
 
-## Sync protocol
+The transfer is serial: one operation at a time, one active drain at a time.
+Each successful operation is removed by `op_id`; operations added during the
+transfer stay queued. Operations that are not currently being sent are
+coalesced per item and field, so quick repeated toggles do not grow the queue.
+Each request has a timeout.
 
-`POST /api/shopping/sync` with:
+## Replaying through the existing endpoints
 
-```json
-{
-  "base_version": 7,
-  "operations": [ … ]
-}
-```
+There is no separate sync endpoint. Queued operations replay through the same
+API calls an online client uses:
 
-- `base_version` is the `version` from the last successful list response.
-- The server compares it with `meta.list_revision`.
-- Mismatch → `409` with the current entries and version. The client clears its
-  queue and shows "Die Liste wurde inzwischen an anderer Stelle geändert."
-- Match → operations are applied in one transaction and the response contains
-  the new `version`, the resulting `entries`, and `mapping` entries
-  `{ client_id, id }` for offline adds.
+- `check` → `PATCH /api/shopping/:id` with `{ checked }`
+- `set_quantity` → `PATCH /api/shopping/:id` with `{ quantity }`
+- `add` → `POST /api/shopping` with `{ name, quantity, checked, client_id }`
 
-Add operations are idempotent through `list_entries.client_id`: a retry after a
-lost response finds the existing row instead of creating a duplicate. A name
-that already exists as an open item is not inserted twice and its quantity is
-left unchanged.
+Every operation is repeatable:
+
+- setting a check state or a quantity has the same result when repeated,
+- a `POST` with an existing `client_id` returns the existing entry instead of
+  creating another row, so a retry after a lost response is safe,
+- adding the same open name again does not create a duplicate and leaves its
+  quantity unchanged; a checked entry does not count as an open duplicate.
+
+On success only that operation is removed and the local entry is reconciled
+with the server response. Network errors, timeouts and 5xx responses keep the
+operation for the next trigger. A definitive 4xx rejection removes that one
+operation and reports the server error; a 404 for a deleted item is dropped
+silently.
+
+While any operation is queued, the local list stays authoritative and a server
+list response never overwrites it. `refreshShopping()` first drains the queue
+and only loads the server list when the queue is empty. Online-only actions
+(rename, delete, reorder, completion, preparing a shop, the assistant) require
+an empty queue and trigger a drain first.
 
 ## When syncing happens
 
+- immediately after a local change,
 - on app start,
 - on the browser `online` event,
-- when the page becomes visible again (`visibilitychange`).
+- when the page becomes visible again (`visibilitychange`),
+- during the regular 45-second refresh while the page is visible.
 
 iOS has no Background Sync, so these explicit events are the whole strategy.
-The page also refreshes every 45 seconds while it is visible and idle.
+
+## Multiple devices
+
+Two people shopping at the same time each send only their own operations; a
+device that did not touch an item sends nothing for it and therefore cannot
+revert it from a stale cache. Operations touch independent fields where
+possible (`checked_at` versus `quantity`). If two operations really conflict,
+the last one to reach the server wins for that item/field. There is no 409
+conflict response and no wholesale discard of a queue. Add retries are
+idempotent via `client_id` and the open-name duplicate rule.
+
+If one device completes a purchase while another still has queued changes for
+the removed rows, those follow-up operations receive 404 and are dropped; the
+next refresh shows the completed list.
 
 ## Service worker
 
@@ -82,12 +120,36 @@ the `/einkauf` HTML response. The list itself is not in the cached HTML; it is
 loaded from the API or, when offline, from `localStorage`. That keeps caching
 per-user data out of the shared service-worker cache.
 
+## Learnings from the earlier offline implementation
+
+The first implementation used online direct writes plus a batch sync endpoint
+with `base_version` and a `409` on a stale revision. Several failures led to
+the simpler model above, and these points should not be reintroduced:
+
+- `navigator.onLine` only reports a network interface, not whether the server
+  is reachable. In a supermarket it is often true while requests hang or fail.
+  Never branch on it to decide whether to use the local queue.
+- Mixing direct online writes with versioned offline batches produced stale
+  cached revisions. An online write bumped the server revision without always
+  refreshing the browser cache, so the next sync was rejected.
+- Rejecting a stale batch with `409` and clearing the whole queue destroyed all
+  local changes, which looked like "all checkmarks suddenly disappeared".
+- Clearing the queue wholesale after a successful transfer also lost
+  operations that had been added while the request was in flight.
+- A refresh that overwrites local state while operations are queued reverts
+  checkmarks. Only load the server list when nothing is pending.
+- Requests without a timeout left checkboxes disabled and the composer stuck.
+  Optimistic local updates plus timeouts keep the UI responsive.
+- Idempotent single operations make conflict handling unnecessary; a 409
+  revision protocol and merge UI cost more than last-write-wins on a
+  household list.
+
 ## Deliberate limits
 
-- No mutation queue for delete, rename or reorder. Those controls require a
-  working connection. Quantity changes are the exception, because they are
-  quick corrections during a shop.
-- No automatic merge of divergent revisions. The server list wins.
+- No mutation queue for delete, rename, reorder or completion. Those controls
+  require a drained queue.
+- No automatic merge UI. Conflicting changes on the same item/field resolve by
+  arrival order at the server.
 - No IndexedDB. The queue and one cached list are small enough for
   `localStorage`.
 - No offline completion of a purchase. "Einkauf erledigt" stays online-only.

@@ -57,25 +57,15 @@ The shopping composer merges favourites with purchase-history suggestions in
 the browser. The merged list is never stored: history and favourites stay the
 two separate sources of truth.
 
-## Offline list revision
+## Offline writes
 
-`meta.list_revision` is a monotonically increasing counter for the live list. It
-is bumped in the same transaction as every real list write (add, check, rename,
-quantity change, delete, reorder, assistant apply, restore and completion).
-Read-only requests do not bump it.
-
-An offline client sends its last seen revision as `base_version` with a batch of
-changes. If the server's revision has moved on, the whole batch is rejected with
-`409` and the client discards its queue. This is deliberate: a merge UI costs
-far more than the rare conflict in a household list.
-
-`list_entries.client_id` is a client-generated UUID for items added offline. A
-partial unique index makes add retries idempotent and lets the sync response map
-`client_id` to the canonical integer id. The primary key stays the SQLite
-integer id; there is no UUID migration.
-
-A checked state is allowed on an add operation, so an item added offline can be
-ticked immediately without a second request.
+Online changes and replayed offline operations use the same write paths, so
+each list change still creates a snapshot through `#writeShopping` or
+`#snapshotShopping`. `list_entries.client_id` is a client-generated UUID for
+an item added offline. Its partial unique index makes a `POST` retry return the
+existing row instead of inserting a duplicate. The imperative queue replay and
+concurrency rules live in `docs/offline.md`; there is no revision counter or
+batch sync endpoint.
 
 ## Rejected
 
@@ -88,5 +78,5 @@ ticked immediately without a second request.
   duplicate `purchase_items` and add a catalog the product does not use yet.
 - **UUID primary keys.** Every existing route, snapshot and history reference
   uses integer ids. A client id only needs to make one add retry idempotent.
-- **Automatic merge on revision conflict.** Dropping the local queue and
-  showing the server state is the honest, simple behaviour.
+- **A versioned batch sync endpoint.** Replaying idempotent single operations
+  through the normal endpoints avoids revision conflicts and queue-wide drops.

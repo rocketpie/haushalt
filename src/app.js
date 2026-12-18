@@ -1049,67 +1049,7 @@ function createApp({
       suggestions: store.shoppingSuggestions(100),
       markets: store.shoppingMarkets(),
       favorites: store.listFavorites(req.auth.email),
-      version: store.getListRevision(),
       today: localDate(config.timezone),
-    });
-  });
-
-  app.post('/api/shopping/sync', requireApiAuth, (req, res) => {
-    if (!Array.isArray(req.body?.operations)) {
-      return res.status(400).json({ error: 'Ungültige Synchronisierung.' });
-    }
-    const operations = req.body.operations.slice(0, 200).map((operation) => {
-      if (operation?.op === 'add') {
-        const quantity = normalizeQuantity(operation.quantity, { min: 1, max: 99, fallback: 1 });
-        if (quantity === null) return null;
-        return {
-          op: 'add',
-          name: truncate(normalizeName(operation.name), 200),
-          quantity,
-          checked: operation.checked === true,
-          client_id:
-            typeof operation.client_id === 'string' ? operation.client_id.slice(0, 100) : null,
-        };
-      }
-      if (operation?.op === 'check') {
-        return {
-          op: 'check',
-          id: Number(operation.id),
-          checked: operation.checked === true,
-        };
-      }
-      if (operation?.op === 'set_quantity') {
-        const quantity = normalizeQuantity(operation.quantity, { min: 1, max: 99, fallback: null });
-        if (quantity === null) return null;
-        return {
-          op: 'set_quantity',
-          id: Number(operation.id),
-          quantity,
-        };
-      }
-      return null;
-    });
-    if (operations.some((operation) => operation === null)) {
-      return res.status(400).json({ error: 'Ungültige Synchronisierung.' });
-    }
-
-    const result = store.applyShoppingSync({
-      baseVersion: req.body?.base_version,
-      operations,
-      email: req.auth.email,
-    });
-    if (result.conflict) {
-      return res.status(409).json({
-        error: 'Die Liste wurde inzwischen an anderer Stelle geändert.',
-        version: result.version,
-        entries: result.entries,
-      });
-    }
-    res.json({
-      ok: true,
-      version: result.version,
-      entries: result.entries,
-      mapping: result.mapping,
     });
   });
 
@@ -1118,10 +1058,26 @@ function createApp({
     if (!name) return res.status(400).json({ error: 'Bitte gib einen Artikel ein.' });
     const quantity = normalizeQuantity(req.body?.quantity, { min: 1, max: 99, fallback: 1 });
     if (quantity === null) return res.status(400).json({ error: 'Ungültige Menge.' });
+    if (req.body?.checked !== undefined && typeof req.body.checked !== 'boolean') {
+      return res.status(400).json({ error: 'Ungültiger Status.' });
+    }
+    let clientId = null;
+    if (req.body?.client_id !== undefined) {
+      if (
+        typeof req.body.client_id !== 'string' ||
+        req.body.client_id.length === 0 ||
+        req.body.client_id.length > 100
+      ) {
+        return res.status(400).json({ error: 'Ungültige Client-ID.' });
+      }
+      clientId = req.body.client_id;
+    }
 
     const { entry, created, error } = store.addShoppingEntry({
       name,
       quantity,
+      checked: req.body?.checked === true,
+      clientId,
       email: req.auth.email,
     });
     if (error === 'invalid_quantity') return res.status(400).json({ error: 'Ungültige Menge.' });
@@ -1167,7 +1123,7 @@ function createApp({
       email: req.auth.email,
     });
     if (!result) return res.status(404).json({ error: 'Artikel nicht gefunden.' });
-    res.json({ entry: result.entry, version: store.getListRevision() });
+    res.json({ entry: result.entry });
   });
 
   app.delete('/api/shopping/:id', requireApiAuth, (req, res) => {

@@ -106,7 +106,6 @@ class Store {
     }
 
     this.setMeta('schema_version', String(SCHEMA_VERSION));
-    if (!this.getMeta('list_revision')) this.setMeta('list_revision', '1');
     if (!this.getMeta('created_at')) this.setMeta('created_at', now);
   }
 
@@ -243,14 +242,6 @@ class Store {
          ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
       )
       .run(key, value);
-  }
-
-  getListRevision() {
-    return Number.parseInt(this.getMeta('list_revision') || '0', 10) || 0;
-  }
-
-  #bumpListRevision() {
-    this.setMeta('list_revision', String(this.getListRevision() + 1));
   }
 
   // ---------------------------------------------------------------- users
@@ -612,10 +603,6 @@ class Store {
          )`,
       )
       .run(SNAPSHOT_LIMIT);
-    // Every real list write advances the revision. It is bumped here so all
-    // write paths (user, assistant, restore, completion) stay in sync, and it
-    // rolls back with the surrounding transaction.
-    this.#bumpListRevision();
   }
 
   #writeShopping(actor, source, callback) {
@@ -703,11 +690,19 @@ class Store {
     return this.listFavorites(email);
   }
 
-  addShoppingEntry({ name, quantity, email, source = 'user' }) {
+  addShoppingEntry({ name, quantity, checked = false, clientId = null, email, source = 'user' }) {
     const cleaned = normalizeName(name);
     if (!cleaned) return { entry: null, created: false };
     const qty = this.#normalizeShoppingQuantity(quantity, 1);
     if (qty === null) return { entry: null, created: false, error: 'invalid_quantity' };
+
+    // An offline add retries with the same client id after a lost response.
+    if (clientId) {
+      const retried = this.db
+        .prepare('SELECT id FROM list_entries WHERE client_id = ?')
+        .get(clientId);
+      if (retried) return { entry: this.getShoppingEntry(retried.id), created: false };
+    }
 
     // A checked entry still occupies its place in the list. Only an open entry
     // counts as a duplicate, matching the old "two open rows would be noise"
@@ -733,7 +728,10 @@ class Store {
       const { max } = this.db
         .prepare('SELECT COALESCE(MAX(position), -1) AS max FROM list_entries')
         .get();
-      const id = this.#insertShoppingEntryUnlocked(cleaned, Number(max) + 1, null, qty);
+      const id = this.#insertShoppingEntryUnlocked(cleaned, Number(max) + 1, clientId, qty);
+      if (checked === true) {
+        this.db.prepare('UPDATE list_entries SET checked_at = ? WHERE id = ?').run(nowIso(), id);
+      }
       return { entry: this.getShoppingEntry(id), created: true };
     });
   }
@@ -775,104 +773,6 @@ class Store {
         entries.push(this.getShoppingEntry(id));
       }
       return entries;
-    });
-  }
-
-  // Offline batch: the client sends every queued change with the revision it
-  // last saw. A stale revision is rejected wholesale instead of merged.
-  applyShoppingSync({ baseVersion, operations, email }) {
-    const base = Number(baseVersion);
-    const current = this.getListRevision();
-    if (!Number.isInteger(base) || base !== current) {
-      return {
-        conflict: true,
-        version: current,
-        entries: this.#listShoppingEntriesUnlocked(),
-        mapping: [],
-      };
-    }
-    if (!Array.isArray(operations) || operations.length === 0) {
-      return {
-        conflict: false,
-        version: current,
-        entries: this.#listShoppingEntriesUnlocked(),
-        mapping: [],
-      };
-    }
-
-    return this.#tx(() => {
-      this.#snapshotShopping(email, 'user');
-      const findClient = this.db.prepare('SELECT id FROM list_entries WHERE client_id = ?');
-      const findOpenByName = this.db.prepare(
-        `SELECT id FROM list_entries
-         WHERE type = 'item' AND checked_at IS NULL AND name = ? COLLATE NOCASE
-         LIMIT 1`,
-      );
-      const setCheckedAt = this.db.prepare('UPDATE list_entries SET checked_at = ? WHERE id = ?');
-      const setQuantity = this.db.prepare('UPDATE list_entries SET quantity = ? WHERE id = ?');
-      const mapping = [];
-
-      for (const operation of operations) {
-        if (operation?.op === 'add') {
-          const clientId =
-            typeof operation.client_id === 'string' && operation.client_id.length <= 100
-              ? operation.client_id
-              : null;
-          if (clientId) {
-            const existing = findClient.get(clientId);
-            if (existing) {
-              mapping.push({ client_id: clientId, id: existing.id });
-              continue;
-            }
-          }
-
-          const name = normalizeName(operation.name);
-          if (!name) continue;
-          const quantity = this.#normalizeShoppingQuantity(operation.quantity, 1);
-          if (quantity === null) continue;
-
-          const duplicate = findOpenByName.get(name);
-          if (duplicate) {
-            if (clientId) mapping.push({ client_id: clientId, id: duplicate.id });
-            continue;
-          }
-
-          const { max } = this.db
-            .prepare('SELECT COALESCE(MAX(position), -1) AS max FROM list_entries')
-            .get();
-          const id = this.#insertShoppingEntryUnlocked(name, Number(max) + 1, clientId, quantity);
-          if (operation.checked === true) setCheckedAt.run(nowIso(), id);
-          if (clientId) mapping.push({ client_id: clientId, id });
-          continue;
-        }
-
-        if (operation?.op === 'check') {
-          const id = Number(operation.id);
-          if (!Number.isInteger(id) || id < 1) continue;
-          const entry = this.getShoppingEntry(id);
-          if (!entry || entry.type !== 'item') continue;
-          const nextCheckedAt = operation.checked ? entry.checked_at || nowIso() : null;
-          if ((entry.checked_at || null) !== nextCheckedAt) setCheckedAt.run(nextCheckedAt, id);
-          continue;
-        }
-
-        if (operation?.op === 'set_quantity') {
-          const id = Number(operation.id);
-          if (!Number.isInteger(id) || id < 1) continue;
-          const entry = this.getShoppingEntry(id);
-          if (!entry || entry.type !== 'item') continue;
-          const quantity = this.#normalizeShoppingQuantity(operation.quantity, null);
-          if (quantity === null || quantity === entry.quantity) continue;
-          setQuantity.run(quantity, id);
-        }
-      }
-
-      return {
-        conflict: false,
-        version: this.getListRevision(),
-        entries: this.#listShoppingEntriesUnlocked(),
-        mapping,
-      };
     });
   }
 

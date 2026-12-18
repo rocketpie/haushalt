@@ -34,9 +34,27 @@
     }
   }
 
+  const sendingOperationIds = new Set();
+  let queueDrainPromise = null;
+
   function readQueue() {
-    const queue = readStoredJson(queueKey, []);
-    return Array.isArray(queue) ? queue : [];
+    const stored = readStoredJson(queueKey, []);
+    if (!Array.isArray(stored)) return [];
+    let migrated = false;
+    const queue = [];
+    for (const operation of stored) {
+      if (!operation || !['add', 'check', 'set_quantity'].includes(operation.op)) continue;
+      let next = operation;
+      // Earlier builds stored operations without their own id. Keep an
+      // existing queue usable after an update instead of dropping it.
+      if (typeof operation.op_id !== 'string' || !operation.op_id) {
+        next = { ...operation, op_id: newClientId() };
+        migrated = true;
+      }
+      queue.push(next);
+    }
+    if (migrated) writeStoredJson(queueKey, queue);
+    return queue;
   }
 
   function saveQueue(queue) {
@@ -134,18 +152,31 @@
     }, 3800);
   }
 
-  async function api(path, { method = 'GET', body } = {}) {
-    const response = await fetch(path, {
-      method,
-      headers: {
-        Accept: 'application/json',
-        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: 'no-store',
-    });
-
-    const data = await response.json().catch(() => ({}));
+  async function api(path, { method = 'GET', body, timeoutMs = 15_000 } = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response;
+    let data;
+    try {
+      response = await fetch(path, {
+        method,
+        headers: {
+          Accept: 'application/json',
+          ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      data = await response.json().catch(() => ({}));
+    } catch (error) {
+      if (error?.name === 'AbortError') {
+        throw new Error('Die Anfrage hat zu lange gedauert.');
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
     if (response.status === 401) {
       window.location.assign('/login');
       throw new Error('Bitte melde dich erneut an.');
@@ -304,24 +335,9 @@
     const q = normalizeQty(quantity);
     if (normalizeQty(entry.quantity) === q) return false;
     entry.quantity = q;
-
-    if (entry.pending) {
-      const queue = readQueue();
-      const op = queue.find((candidate) => candidate.op === 'add' && candidate.client_id === entry.client_id);
-      if (op) op.quantity = q;
-      saveQueue(queue);
-      saveShoppingCache();
-      if (navigator.onLine) syncShopping();
-      return true;
-    }
-
-    const queue = readQueue().filter(
-      (candidate) => !(candidate.op === 'set_quantity' && Number(candidate.id) === Number(entry.id)),
-    );
-    queue.push({ op: 'set_quantity', id: entry.id, quantity: q });
-    saveQueue(queue);
+    queueQuantity(entry, q);
     saveShoppingCache();
-    if (navigator.onLine) syncShopping();
+    void drainShoppingQueue();
     return true;
   }
 
@@ -447,7 +463,7 @@
           checked ? `${entry.name} wieder öffnen` : `${entry.name} abhaken`,
         );
         checkbox.addEventListener('change', () => {
-          toggleChecked(entry, checkbox.checked, checkbox);
+          toggleChecked(entry, checkbox.checked);
         });
         label.append(checkbox);
         row.append(label);
@@ -489,9 +505,6 @@
           })
             .then((result) => {
               entry.name = result.entry?.name || nextName;
-              if (state.shopping && Number.isInteger(result.version)) {
-                state.shopping.version = result.version;
-              }
               saveShoppingCache();
               if (editingShoppingId === domId) {
                 const currentInput = $('#shopping-active')?.querySelector(
@@ -577,6 +590,7 @@
             delimiter ? `„${entry.name}“ als Artikel` : `„${entry.name}“ als Abschnitt`,
           );
           toggle.addEventListener('click', async () => {
+            if (!(await ensureShoppingQueueEmpty())) return;
             toggle.disabled = true;
             try {
               await api(`/api/shopping/${entry.id}`, {
@@ -594,6 +608,7 @@
 
           row.append(
             deleteButton(`„${entry.name}“ löschen`, async () => {
+              if (!(await ensureShoppingQueueEmpty())) return;
               try {
                 await api(`/api/shopping/${entry.id}`, { method: 'DELETE' });
                 editingShoppingId = null;
@@ -612,6 +627,10 @@
         editBtn.setAttribute('aria-label', editBtn.title);
         editBtn.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none"><path d="M4 20h4l10.2-10.2a1 1 0 0 0 0-1.4L15.6 5.8a1 1 0 0 0-1.4 0L4 16v4Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m12.8 7.2 4 4" stroke="currentColor" stroke-width="1.8"/></svg>';
         editBtn.addEventListener('click', () => {
+          if (!editing && readQueue().length > 0) {
+            void ensureShoppingQueueEmpty();
+            return;
+          }
           const nextEditing = !editing;
           editingShoppingId = nextEditing ? domId : null;
           renderShopping();
@@ -631,75 +650,247 @@
   }
 
   async function loadShopping() {
-    state.shopping = await api('/api/shopping');
+    const data = await api('/api/shopping');
+    // A local change may have been queued while the request was in flight.
+    // Never replace the optimistic list in that case.
+    if (readQueue().length > 0) return;
+    state.shopping = data;
     offlineNoticeShown = false;
     saveShoppingCache();
     renderShopping();
   }
 
-  function applyOfflineCheck(entry, checked, previousCheckedAt) {
-    entry.checked_at = checked ? previousCheckedAt || new Date().toISOString() : null;
+  // The queue is the single place where local changes wait for the server.
+  // Operations are immutable once sending starts; coalescing only touches
+  // operations that have not been sent yet.
+  function latestUnsentOperation(queue, predicate) {
+    for (let index = queue.length - 1; index >= 0; index -= 1) {
+      const operation = queue[index];
+      if (!predicate(operation)) continue;
+      if (sendingOperationIds.has(operation.op_id)) return null;
+      return operation;
+    }
+    return null;
+  }
+
+  function queueCheck(entry, checked) {
     const queue = readQueue();
-    const existing = queue.findIndex(
-      (operation) => operation.op === 'check' && operation.id === entry.id,
+    if (entry.pending) {
+      // The add stays immutable. A tick before the add is confirmed becomes a
+      // follow-up that resolves through client_id once the server id is known.
+      const waiting = latestUnsentOperation(
+        queue,
+        (operation) => operation.op === 'check' && operation.client_id === entry.client_id,
+      );
+      if (waiting) waiting.checked = checked;
+      else {
+        queue.push({
+          op_id: newClientId(),
+          op: 'check',
+          client_id: entry.client_id,
+          checked,
+        });
+      }
+      saveQueue(queue);
+      return;
+    }
+
+    const waiting = latestUnsentOperation(
+      queue,
+      (operation) =>
+        operation.op === 'check' && Number(operation.id) === Number(entry.id) && !operation.client_id,
     );
-    const operation = { op: 'check', id: entry.id, checked };
-    if (existing >= 0) queue[existing] = operation;
-    else queue.push(operation);
+    if (waiting) waiting.checked = checked;
+    else queue.push({ op_id: newClientId(), op: 'check', id: entry.id, checked });
     saveQueue(queue);
+  }
+
+  function queueQuantity(entry, quantity) {
+    const queue = readQueue();
+    if (entry.pending) {
+      const waiting = latestUnsentOperation(
+        queue,
+        (operation) =>
+          operation.op === 'set_quantity' && operation.client_id === entry.client_id,
+      );
+      if (waiting) waiting.quantity = quantity;
+      else {
+        queue.push({
+          op_id: newClientId(),
+          op: 'set_quantity',
+          client_id: entry.client_id,
+          quantity,
+        });
+      }
+      saveQueue(queue);
+      return;
+    }
+
+    const waiting = latestUnsentOperation(
+      queue,
+      (operation) =>
+        operation.op === 'set_quantity' &&
+        Number(operation.id) === Number(entry.id) &&
+        !operation.client_id,
+    );
+    if (waiting) waiting.quantity = quantity;
+    else queue.push({ op_id: newClientId(), op: 'set_quantity', id: entry.id, quantity });
+    saveQueue(queue);
+  }
+
+  function findOperationEntry(operation) {
+    const entries = state.shopping?.entries || [];
+    if (operation.id !== undefined && operation.id !== null) {
+      const byId = entries.find((entry) => Number(entry.id) === Number(operation.id));
+      if (byId) return byId;
+    }
+    if (operation.client_id) {
+      return entries.find((entry) => entry.client_id === operation.client_id) || null;
+    }
+    return null;
+  }
+
+  function hasQueuedChangesFor(entry) {
+    return readQueue().some((operation) => {
+      if (operation.client_id && entry.client_id) {
+        if (operation.client_id === entry.client_id) return true;
+      }
+      return (
+        operation.id !== undefined &&
+        operation.id !== null &&
+        entry.id !== null &&
+        Number(operation.id) === Number(entry.id)
+      );
+    });
+  }
+
+  function removeQueueOperation(opId) {
+    saveQueue(readQueue().filter((operation) => operation.op_id !== opId));
+  }
+
+  function applyOperationResult(operation, result) {
+    if (operation.op === 'add') {
+      const entry = findOperationEntry(operation);
+      const serverEntry = result.entry;
+      if (!entry || !serverEntry) return;
+      entry.id = serverEntry.id;
+      entry.type = serverEntry.type;
+      entry.name = serverEntry.name;
+      entry.position = serverEntry.position;
+      // Keep the local id so follow-up check/quantity operations still find it.
+      entry.client_id = operation.client_id;
+      entry.pending = false;
+      if (!hasQueuedChangesFor(entry)) {
+        entry.quantity = normalizeQty(serverEntry.quantity);
+        entry.checked_at = serverEntry.checked_at || null;
+      }
+      return;
+    }
+
+    const entry = findOperationEntry(operation);
+    if (!entry || !result.entry) return;
+    if (!hasQueuedChangesFor(entry)) {
+      entry.quantity = normalizeQty(result.entry.quantity);
+      entry.checked_at = result.entry.checked_at || null;
+    }
+  }
+
+  async function sendQueuedOperation(operation) {
+    if (operation.op === 'add') {
+      return api('/api/shopping', {
+        method: 'POST',
+        body: {
+          name: operation.name,
+          quantity: operation.quantity,
+          checked: operation.checked === true,
+          client_id: operation.client_id,
+        },
+        timeoutMs: 10_000,
+      });
+    }
+
+    const entry = findOperationEntry(operation);
+    const id =
+      operation.id !== undefined && operation.id !== null ? operation.id : entry?.id;
+    if (!Number.isInteger(Number(id)) || Number(id) < 1) {
+      // A follow-up for a pending add whose add response was rejected or
+      // lost without a server row can no longer be applied.
+      return null;
+    }
+    if (operation.op === 'check') {
+      return api(`/api/shopping/${Number(id)}`, {
+        method: 'PATCH',
+        body: { checked: operation.checked === true },
+        timeoutMs: 10_000,
+      });
+    }
+    return api(`/api/shopping/${Number(id)}`, {
+      method: 'PATCH',
+      body: { quantity: normalizeQty(operation.quantity) },
+      timeoutMs: 10_000,
+    });
+  }
+
+  function drainShoppingQueue() {
+    if (queueDrainPromise) return queueDrainPromise;
+    queueDrainPromise = (async () => {
+      try {
+        while (true) {
+          const operation = readQueue()[0];
+          if (!operation) return true;
+          sendingOperationIds.add(operation.op_id);
+          try {
+            const result = await sendQueuedOperation(operation);
+            removeQueueOperation(operation.op_id);
+            if (result) applyOperationResult(operation, result);
+            saveShoppingCache();
+            renderShopping();
+          } catch (error) {
+            if (error?.status === 401) {
+              window.location.assign('/login');
+              return false;
+            }
+            if (error?.status === 404) {
+              removeQueueOperation(operation.op_id);
+              continue;
+            }
+            if (error?.status && error.status < 500) {
+              removeQueueOperation(operation.op_id);
+              toast(error.message || 'Änderung wurde abgelehnt.', 'error');
+              continue;
+            }
+            // Unreachable, timed out or server error: keep the operation and
+            // retry on the next trigger. The local list stays as it is.
+            return false;
+          } finally {
+            sendingOperationIds.delete(operation.op_id);
+          }
+        }
+      } finally {
+        queueDrainPromise = null;
+      }
+    })();
+    return queueDrainPromise;
+  }
+
+  async function ensureShoppingQueueEmpty() {
+    if (readQueue().length === 0) return true;
+    await drainShoppingQueue();
+    if (readQueue().length === 0) return true;
+    toast('Bitte warte, bis die Änderungen übertragen sind.', 'info');
+    return false;
+  }
+
+  function toggleChecked(entry, checked) {
+    entry.checked_at = checked ? new Date().toISOString() : null;
+    queueCheck(entry, checked);
     saveShoppingCache();
     renderShopping();
-    toast('Offline gespeichert. Wird übertragen, sobald du wieder online bist.', 'info');
+    toast(checked ? `„${entry.name}“ abgehakt.` : `„${entry.name}“ ist wieder offen.`, 'success');
+    void drainShoppingQueue();
   }
 
-  async function toggleChecked(entry, checked, checkbox) {
-    const previousCheckedAt = entry.checked_at;
-
-    // A locally added item is still part of its queued add operation. Toggling
-    // it updates that operation instead of queuing a check with no server id.
-    if (entry.pending) {
-      entry.checked_at = checked ? new Date().toISOString() : null;
-      const queue = readQueue();
-      const operation = queue.find(
-        (candidate) => candidate.op === 'add' && candidate.client_id === entry.client_id,
-      );
-      if (operation) {
-        operation.checked = checked;
-        saveQueue(queue);
-      }
-      saveShoppingCache();
-      renderShopping();
-      if (navigator.onLine) syncShopping();
-      return;
-    }
-
-    if (!navigator.onLine) {
-      applyOfflineCheck(entry, checked, previousCheckedAt);
-      return;
-    }
-
-    checkbox.disabled = true;
-    try {
-      await api(`/api/shopping/${entry.id}`, {
-        method: 'PATCH',
-        body: { checked },
-      });
-      await loadShopping();
-      toast(checked ? `„${entry.name}“ abgehakt.` : `„${entry.name}“ ist wieder offen.`, 'success');
-    } catch (error) {
-      checkbox.disabled = false;
-      if (error.status) {
-        checkbox.checked = Boolean(previousCheckedAt);
-        toast(error.message, 'error');
-        return;
-      }
-      // The request never reached the server. Keep the local state and retry.
-      checkbox.checked = checked;
-      applyOfflineCheck(entry, checked, previousCheckedAt);
-    }
-  }
-
-  function addOfflineItem(name, quantity = 1) {
+  function addLocalItem(name, quantity = 1) {
     const data = state.shopping;
     if (!data) return false;
     if (!Array.isArray(data.entries)) data.entries = [];
@@ -725,77 +916,33 @@
       pending: true,
     });
     const queue = readQueue();
-    queue.push({ op: 'add', client_id: clientId, name, quantity: normalizeQty(quantity), checked: false });
+    queue.push({
+      op_id: newClientId(),
+      op: 'add',
+      client_id: clientId,
+      name,
+      quantity: normalizeQty(quantity),
+      checked: false,
+    });
     saveQueue(queue);
     saveShoppingCache();
     renderShopping();
     return true;
   }
 
-  async function syncShopping() {
-    const queue = readQueue();
-    if (queue.length === 0) return false;
-    const cached = readShoppingCache();
-
-    let response;
-    try {
-      response = await fetch('/api/shopping/sync', {
-        method: 'POST',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          base_version: cached?.version ?? null,
-          operations: queue,
-        }),
-        cache: 'no-store',
-      });
-    } catch {
-      return false;
-    }
-
-    if (response.status === 401) {
-      window.location.assign('/login');
-      return true;
-    }
-
-    const data = await response.json().catch(() => ({}));
-    if (response.status === 409) {
-      // Deliberately simple conflict handling: drop the queue and show the
-      // server's list. The alternative is a merge UI that the household does
-      // not need.
-      saveQueue([]);
-      state.shopping = {
-        ...(cached || {}),
-        entries: data.entries || [],
-        version: data.version,
-        suggestions: cached?.suggestions || [],
-        markets: cached?.markets || [],
-        favorites: cached?.favorites || [],
-        today: cached?.today || '',
-      };
-      saveShoppingCache();
-      renderShopping();
-      toast(
-        'Die Liste wurde inzwischen an anderer Stelle geändert. Deine Offline-Änderungen wurden verworfen.',
-        'error',
-      );
-      return true;
-    }
-    if (!response.ok) {
-      toast(data.error || 'Die Synchronisierung ist fehlgeschlagen.', 'error');
-      return true;
-    }
-
-    saveQueue([]);
-    await loadShopping();
-    toast('Offline-Änderungen übertragen.', 'success');
-    return true;
-  }
-
   async function refreshShopping() {
-    if (readQueue().length > 0 && navigator.onLine) {
-      const synced = await syncShopping();
-      if (synced) return;
+    // Offline reloads need the cached list before queued follow-up operations
+    // can resolve their local item ids.
+    if (!state.shopping) {
+      const cached = readShoppingCache();
+      if (cached) {
+        state.shopping = cached;
+        renderShopping();
+      }
     }
+    if (readQueue().length > 0) await drainShoppingQueue();
+    // Never overwrite local pending changes with an older server list.
+    if (readQueue().length > 0) return;
 
     try {
       await loadShopping();
@@ -815,11 +962,7 @@
   }
 
   async function reorderShopping(ids) {
-    if (readQueue().some((operation) => operation.op === 'add')) {
-      toast('Sortieren ist erst nach dem Abgleich der Offline-Artikel möglich.', 'info');
-      await refreshShopping();
-      return;
-    }
+    if (!(await ensureShoppingQueueEmpty())) return;
     try {
       const result = await api('/api/shopping/reorder', { method: 'POST', body: { ids } });
       state.shopping = { ...state.shopping, entries: result.entries };
@@ -830,9 +973,10 @@
     }
   }
 
-  function openCompleteShopping() {
+  async function openCompleteShopping() {
     const data = state.shopping;
     if (!data) return;
+    if (!(await ensureShoppingQueueEmpty())) return;
     const checked = data.entries.filter(
       (entry) => entry.type === 'item' && entry.checked_at,
     );
@@ -953,8 +1097,9 @@
     });
   }
 
-  function openPrepareShopping() {
+  async function openPrepareShopping() {
     if (!state.shopping) return;
+    if (!(await ensureShoppingQueueEmpty())) return;
 
     const loading = el('p', 'assistant-reply', 'Fällige Artikel werden geprüft …');
     const { modal, close } = openModal({
@@ -1359,32 +1504,13 @@
     syncComposerSuggestionAria();
   }
 
-  async function addShoppingItem(name, quantity) {
-    let queuedOffline = false;
-    if (navigator.onLine) {
-      try {
-        const result = await api('/api/shopping', { method: 'POST', body: { name, quantity } });
-        toast(result.created ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.', 'success');
-      } catch (error) {
-        if (error.status) throw error;
-        queuedOffline = addOfflineItem(name, quantity);
-        toast(
-          queuedOffline
-            ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
-            : 'Steht schon auf der Liste.',
-          queuedOffline ? 'success' : 'info',
-        );
-      }
-    } else {
-      queuedOffline = addOfflineItem(name, quantity);
-      toast(
-        queuedOffline
-          ? 'Offline gespeichert. Wird übertragen, sobald du wieder online bist.'
-          : 'Steht schon auf der Liste.',
-        queuedOffline ? 'success' : 'info',
-      );
-    }
-    if (queuedOffline && navigator.onLine) await syncShopping();
+  function addShoppingItem(name, quantity) {
+    const added = addLocalItem(name, quantity);
+    toast(
+      added ? 'Artikel hinzugefügt.' : 'Steht schon auf der Liste.',
+      added ? 'success' : 'info',
+    );
+    if (added) void drainShoppingQueue();
   }
 
   async function selectComposerSuggestion(name) {
@@ -1401,8 +1527,7 @@
 
     setComposerBusy(true);
     try {
-      await addShoppingItem(name, 1);
-      if (readQueue().length === 0) await loadAll();
+      addShoppingItem(name, 1);
       composerText?.focus();
     } catch (error) {
       toast(error.message, 'error');
@@ -1440,6 +1565,11 @@
     assistantProposal.replaceChildren(el('p', 'assistant-reply', 'Einen Moment …'));
 
     try {
+      if (!(await ensureShoppingQueueEmpty())) {
+        assistantProposal.hidden = true;
+        assistantProposal.replaceChildren();
+        return;
+      }
       const result = await api('/api/assistant', {
         method: 'POST',
         body: { text, path: window.location.pathname },
@@ -1474,10 +1604,10 @@
         await api('/api/todos', { method: 'POST', body: { title: name } });
         toast('To-do hinzugefügt.', 'success');
       } else {
-        await addShoppingItem(name, quantity);
+        addShoppingItem(name, quantity);
       }
       composerText.value = '';
-      if (readQueue().length === 0) await loadAll();
+      if (composerKind === 'todos') await loadTodos();
       composerText.focus();
     } catch (error) {
       toast(error.message, 'error');
